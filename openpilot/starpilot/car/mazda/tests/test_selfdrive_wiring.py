@@ -103,7 +103,7 @@ def test_selfdrived_calls_every_hook():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
             isinstance(node.func.value, (ast.Attribute, ast.Name)) and
             getattr(node.func.value, 'attr', getattr(node.func.value, 'id', None)) == 'mazda_hooks'}
-  assert called == {'filter_events', 'horn_bookmarks', 'planner_mode', 'refresh', 'aol_cues'}
+  assert called == {'filter_events', 'horn_bookmarks', 'planner_mode', 'refresh', 'aol_cues', 'lateral_only_inhibit'}
 
 
 def _hook_site(hook):
@@ -180,26 +180,30 @@ def events_of(names):
   return events
 
 
-def car_state(main=True, buttons=()):
-  cs = structs.CarState(canValid=True)
+def car_state(main=True, buttons=(), gear='drive', can_valid=True, v=10.):
+  cs = structs.CarState(canValid=can_valid, canTimeout=not can_valid, gearShifter=gear, vEgo=v, standstill=v == 0.)
   cs.cruiseState.available = main
   cs.buttonEvents = [structs.CarState.ButtonEvent(type=b, pressed=True) for b in buttons]
   return cs.as_reader()
 
 
 class Cues:
-  """AolCues fed as selfdrived feeds it, one 10 ms step at a time; records the cue alerts it adds."""
+  """AolCues fed as selfdrived feeds it, one 10 ms step at a time (the lateral-only gate first, as _decide_aol_axes runs
+  before update_alerts); records the cue alerts it adds."""
   def __init__(self):
     from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
     self.hooks = MazdaSelfdrive(ti_re(), FakeParams())
     self.am, self.frame, self.now, self.cues = AlertManager(), 0, 10_000_000_000, []
 
-  def step(self, armed, active, *, enabled=False, main=True, events=(), alerts=(), buttons=(), seconds=0.01):
+  def step(self, armed, active, *, enabled=False, main=True, events=(), alerts=(), buttons=(), seconds=0.01, v=10.,
+           gear='drive', can_valid=True):
     for _ in range(max(1, round(seconds * 100))):
       self.frame += 1
       self.now += 10_000_000
       clear = set()
-      out = self.hooks.aol_cues(list(alerts), clear, CS=car_state(main, buttons), intent=NS(lateralArmed=armed),
+      cs = car_state(main, buttons, gear, can_valid, v)
+      self.hooks.lateral_only_inhibit(cs, active=enabled, armed=armed)
+      out = self.hooks.aol_cues(list(alerts), clear, CS=cs, intent=NS(lateralArmed=armed),
                                 enabled=enabled, lateral_active=active, events=events_of(events),
                                 entries=tuple(self.am.alerts.values()), frame=self.frame, now_ns=self.now)
       added = [a for a in out if a.alert_type.startswith('mazdaAol')]
@@ -233,10 +237,16 @@ def test_one_on_cue_per_automatic_arm_and_none_at_pull_away():
   assert c.step(True, True, seconds=2).alert_text_1 == ''  # 1.5 s, then gone
 
 
-def test_on_cue_waits_for_the_first_activation_after_a_main_press_at_a_stop():
+def test_on_cue_waits_for_the_first_activation_after_the_arm():
   c = Cues()
-  c.step(True, False, seconds=60)        # MAIN pressed at a red light: armed, no lateral until the car moves
+  c.step(False, False, seconds=0.5)
+  c.step(True, False, seconds=30)        # armed while lateral cannot be active yet (a TI fault until it recovers)
   c.step(True, True)
+  assert c.cues == ['Steering Assist On']
+  c = Cues()
+  c.step(False, False, v=1.2, seconds=0.5)
+  c.step(True, False, v=1.2, seconds=0.2)  # MAIN pressed while creeping: the gate lets the request out (LateralOnlyGate)
+  c.step(True, True, v=1.2)
   assert c.cues == ['Steering Assist On']
 
 
@@ -267,9 +277,28 @@ def test_off_cue_only_on_an_unexplained_drop_with_main_on():
   assert dropped(buttons=[structs.CarState.ButtonEvent.Type.lkas])[0].cues == []  # a mapped AOL toggle
   c = Cues()
   c.step(True, True, enabled=True, seconds=1)
-  c.step(True, False, seconds=2.5)       # lateral not active for longer than 2 s (e.g. stopped, or a refused arm)
+  c.step(True, False, seconds=2.5)       # lateral not active for longer than 2 s while it could steer (a refused arm)
   c.step(False, False)
   assert c.cues == []
+
+
+def test_off_cue_after_a_stop_when_the_car_pulls_away_and_the_latch_is_refused():
+  # lateral-only was steering into the stop; the gate held output at the light for 30 s; at 3.5 m/s the panda refuses
+  # (its token was lost at the stop) and card drops the latch: the driver hears why steering did not come back
+  def drive(stop=None, drop=None):
+    c = Cues()
+    c.step(True, True, enabled=True, seconds=1)
+    c.step(True, True, seconds=1)
+    c.step(True, False, v=1., seconds=0.5)
+    c.step(True, False, v=0., seconds=30, **(stop or {}))
+    c.step(False, False, **(drop or {'v': 3.5}))
+    c.step(False, False, seconds=0.5, **(drop or {'v': 3.5}))
+    return c.cues
+  assert drive() == ['Steering Assist Off']
+  # parked, then the car is switched off: the latch drops on the CAN loss; a drop in P or on invalid CAN gets no cue
+  assert drive(stop={'gear': 'park'}, drop={'v': 0., 'gear': 'park'}) == []
+  assert drive(drop={'v': 0., 'can_valid': False}) == []
+  assert drive(drop={'v': 0., 'gear': 'park', 'can_valid': False}) == []
 
 
 def test_cues_never_sit_above_or_replace_a_safety_alert():

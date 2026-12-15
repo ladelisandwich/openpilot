@@ -1906,6 +1906,11 @@ class SelfdriveD:
   def _decide_aol_axes(self, CS, intent, native, *, now_ns=0, ordinary_lag=False):
     retained_dm_lateral, lateral_events = lateral_event_context(self, CS, intent, native, now_ns, ordinary_lag)
     reverse_pause = known_reverse_pause(CS, getattr(self, 'car_state_samples', ()))
+    # Mazda TI + radar emulation: no lateral-only output after a stop until 3 m/s (LateralOnlyGate), never when engaged.
+    # The gate keeps state, so it runs on every call, not inside the short-circuit below.
+    mazda_hooks = getattr(self, 'mazda_hooks', None)  # Dom's tests run this method on a namespace
+    mazda_lateral_only_inhibit = bool(mazda_hooks is not None and mazda_hooks.lateral_only_inhibit(
+      CS, active=self.active, armed=bool(intent.lateralArmed) if intent is not None else None))
     pause_brake_mps = self.aol_settings.pause_brake_mps if self.aol_settings is not None else 0.0
     if reverse_pause:
       lateral_events = [event for event in lateral_events if event not in (EventName.wrongGear, EventName.reverseGear)]
@@ -1966,7 +1971,7 @@ class SelfdriveD:
         volkswagen_lateral_output_inhibited(self.CP, CS) or any(
         sample.steerFaultTemporary or pause_brake_mps > 0 and sample.brakePressed and not sample.standstill and
         sample.vEgo < pause_brake_mps
-        for sample, _ in getattr(self, 'car_state_samples', ())))
+        for sample, _ in getattr(self, 'car_state_samples', ())) or mazda_lateral_only_inhibit)
 
   def cold_volkswagen_main_readiness(self, CS, intent, now_ns):
     from opendbc.car.volkswagen.long_aol import qualified as volkswagen_long_qualified

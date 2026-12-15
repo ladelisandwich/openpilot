@@ -87,9 +87,9 @@ verify.py pandad                           # prints the on-device pandad build s
   changes what the car is queried for at fingerprinting, which AOL depends on, so that needs a drive).
 
 
-## Always-on lateral: the startup arm and the driver's cues (2026-12-15, branch `sp7-cand-d`)
+## Always-on lateral: the startup arm, the low-speed gate and the driver's cues (2026-12-15, branch `sp7-cand-d`)
 
-From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3 and R12). Torque Interceptor + radar emulation only
+From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). Torque Interceptor + radar emulation only
 (`stock_aol.ti_re_qualified`, safety param 265): param 0 and every other car behave as before.
 
 - **Startup arm** (`starpilot/car/mazda/stock_intent.py`, `_ti_re_startup`). MAIN is already on when openpilot starts on this
@@ -111,16 +111,34 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3 and R12). Torq
   boot grant (`mazda_stock_aol.h`, the 0x9D branch). The startup arm is then refused, its retries end, and lateral needs a
   MAIN cycle or a SET above 19 mph, as before. A device reboot while driving with MAIN on gets a new boot grant: lateral arms
   after readiness and 1 s steady.
+- **Low-speed gate** (`selfdrive_hooks.LateralOnlyGate`, one OR term in `selfdrived._decide_aol_axes`, evaluated on every
+  call because it keeps state; constants `stock_aol.TI_RE_LAT_ONLY_PAUSE_MPS` = 2.0 and `TI_RE_LAT_ONLY_RESUME_MPS` = 3.0).
+  Lateral-only output (openpilot not engaged) stops after a stop, below 2.0 m/s, outside D, with a door open or the
+  driver's belt unlatched, and comes back by itself, with no chime, at 3.0 m/s (about 7 mph) in D; once steering it
+  continues down to 2.0 m/s. Engaged steering is never gated, at a standstill neither. The latch is kept: for param 265
+  card's `stock_aol.temporary_restriction` also covers vEgo < 3.0 m/s and door/belt, so neither the immediate
+  native-denial rejection nor the 400 ms grace drops it (route 43 13:15:45.634, the logged pull-away drop at 0.27 m/s with
+  the stop's refusal still on the wire: this tree keeps the latch, `logs/tools/build-arming/pullaway_43.py`), and pandad's
+  retain-arm heartbeat keeps the panda's token while nothing is requested.
+- **MAIN pressed while rolling below 3 m/s** lifts the pause until the car reaches 3 m/s or stops: the panda's MAIN grant
+  lapses unless a lateral request follows within 300 ms (`mazda_stock_aol.h`), so a gated press would be refused at 3 m/s.
+  **MAIN pressed at a standstill does not arm** on this car, before this build either: the panda grants output only while
+  moving, and card resets a fresh arm the panda refuses (`logs/tools/build-arming/standstill_arm_probe.py`). With the gate
+  the arm is held and refused at 3 m/s instead. Cycle MAIN while moving.
 - **Cues** (`starpilot/car/mazda/selfdrive_hooks.py` `AolCues`, one guarded call in `selfdrived.update_alerts`). "Steering
   Assist On" (small, prompt, 1.5 s) the first time lateral becomes active after an arm made while disengaged (the startup
-  arm, a MAIN press, also one made at a stop that steers only once moving); engagement arms and pull-aways are silent.
-  "Steering Assist Off / Cycle MAIN or press SET to resume" (mid, prompt, 2 s: the shell draws a second line only for mid)
-  when the latch drops while disengaged with MAIN on, lateral active within 2 s, no immediate or soft-disable event (they
-  show their own alert) and no MAIN/LKAS press. Both are LOW-priority ad-hoc alerts (no EventName, no schema change); a cue
-  waits up to 3 s while any other alert that is LOW or above, or sounds, is up, and a shown cue is retired when one appears.
-- The `stock_aol.py` edit changes FLM's steering-compatibility token; moot while learning is off for this car.
+  arm, a MAIN press; also one made while it cannot steer yet, e.g. a TI fault, which chimes once steering starts);
+  engagement arms and pull-aways are silent. "Steering Assist Off / Cycle MAIN or press SET to resume" (mid, prompt, 2 s:
+  the shell draws a second line only for mid) when the latch drops while disengaged with MAIN on, in D with valid CAN,
+  lateral active within 2 s (a gate pause that began while steering counts, so a refusal at the pull-away after a stop
+  cues), no immediate or soft-disable event (they show their own alert) and no MAIN/LKAS press. Switching the car off in P
+  never cues. Both are LOW-priority ad-hoc alerts (no EventName, no schema change); a cue waits up to 3 s while any other
+  alert that is LOW or above, or sounds, is up, and a shown cue is retired when one appears.
+- The `stock_aol.py` edits change FLM's steering-compatibility token; moot while learning is off for this car.
 - **First drive:** the On chime about 1 s after reaching 10 mph with no pedal and light hands; with the foot on the gas it
-  waits for the lift-off. MAIN off and on again: the On chime once lateral is active.
+  waits for the lift-off. MAIN off and on again while moving: the On chime once lateral is active. At a light in
+  lateral-only: steering lets go below about 4.5 mph and comes back by itself at about 7 mph, without a chime. Backing out
+  of a space and pulling away with the wheel turned: no steering until about 7 mph.
 
 
 ## StarPilot 7: the first drives and what changed after them (2026-11-25, PC session)

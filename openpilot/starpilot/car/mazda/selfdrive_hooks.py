@@ -1,6 +1,6 @@
 """Everything selfdrived does for a Mazda, behind one object.
 
-selfdrived builds it once (make_selfdrive_hooks, None for every other brand) and calls it at five places:
+selfdrived builds it once (make_selfdrive_hooks, None for every other brand) and calls it at these places:
 
   - filter_events:  TCS off (espDisabled) soft-disables only with the MazdaTcsOffAlert toggle
   - horn_bookmarks: one bookmark per horn press with the MazdaHornBookmark toggle (hybrid_buttons.HornBookmarks)
@@ -9,10 +9,12 @@ selfdrived builds it once (make_selfdrive_hooks, None for every other brand) and
   - refresh:        the toggles selfdrived re-reads with its other params
   - aol_cues:       always-on lateral of the Torque Interceptor + radar emulation car (safety param 265): one
                     "Steering Assist On" / "Steering Assist Off" cue per automatic arm or unexplained drop (AolCues)
+  - lateral_only_inhibit: the same car's lateral-only output gate in _decide_aol_axes (LateralOnlyGate)
 
 MazdaHornBookmark is read once, at construction, as before.
 """
-from opendbc.car.mazda.stock_aol import ti_re_qualified
+from opendbc.car import structs
+from opendbc.car.mazda.stock_aol import TI_RE_LAT_ONLY_PAUSE_MPS, TI_RE_LAT_ONLY_RESUME_MPS, ti_re_qualified
 from openpilot.cereal import log
 from openpilot.selfdrive.selfdrived.events import ET, Alert, AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
 from openpilot.starpilot.car.mazda.hybrid_buttons import HornBookmarks, mazda_hybrid_buttons_active, planner_experimental
@@ -37,6 +39,7 @@ class MazdaSelfdrive:
     self.tcs_off_alert = False
     self.hybrid_choice = False
     self.aol_cue = AolCues() if ti_re_qualified(CP, marked_only=True) else None
+    self.lateral_only_gate = LateralOnlyGate() if ti_re_qualified(CP, marked_only=True) else None
     self.refresh(params)
 
   def refresh(self, params) -> None:
@@ -63,7 +66,48 @@ class MazdaSelfdrive:
     any, to `alerts`; add AOL_CUE_EVENT to `clear_event_types` to retire a shown one. TI_RE only."""
     if self.aol_cue is None:
       return alerts
-    return self.aol_cue.update(alerts, clear_event_types, **kwargs)
+    held = self.lateral_only_gate is not None and self.lateral_only_gate.paused
+    return self.aol_cue.update(alerts, clear_event_types, held=held, **kwargs)
+
+  def lateral_only_inhibit(self, CS, *, active: bool, armed: bool | None = None) -> bool:
+    """selfdrived._decide_aol_axes' lateral_inhibit: True withholds lateral-only output (LateralOnlyGate). Never while
+    openpilot is active: engaged steering (at a standstill too) is unchanged. `armed` is the accepted intent's
+    lateralArmed (None when there is no current intent). TI_RE only."""
+    return self.lateral_only_gate is not None and self.lateral_only_gate.update(CS, active=active, armed=armed)
+
+
+class LateralOnlyGate:
+  """Lateral-only output (always-on lateral, openpilot not engaged): paused after a stop, below
+  TI_RE_LAT_ONLY_PAUSE_MPS, outside D or with a door open or the driver's belt unlatched; resumed by itself at
+  TI_RE_LAT_ONLY_RESUME_MPS in D, with no gesture and no cue. The hysteresis keeps it from chattering between the two.
+  Output only: card keeps the latch below the resume speed (stock_aol.temporary_restriction).
+
+  An arm the driver makes while the gate holds output back and the car rolls (a MAIN press: the latch rising while not
+  engaged, in D, moving, door shut, belt latched) lifts the pause until the car reaches TI_RE_LAT_ONLY_RESUME_MPS or
+  stops: the panda's MAIN grant lapses unless a lateral request follows within 300 ms (mazda_stock_aol.h), so a gated
+  arm would only be refused at the resume speed. At a standstill nothing lifts (the panda grants output only while
+  moving, and a fresh arm it refuses there is reset by card either way)."""
+  def __init__(self):
+    self.paused = True
+    self.lifted = False
+    self.armed = None  # the intent's lateralArmed last seen; None until one is seen, so a restart is never an arm
+
+  def update(self, CS, *, active: bool, armed: bool | None = None) -> bool:
+    drive = CS.gearShifter == structs.CarState.GearShifter.drive
+    rose = bool(armed and self.armed is False)
+    if armed is not None:
+      self.armed = bool(armed)
+    if not self.armed:
+      self.lifted = False
+    if CS.standstill or not drive or CS.doorOpen or CS.seatbeltUnlatched:
+      self.paused, self.lifted = True, False
+    elif rose and self.paused and not active:
+      self.paused, self.lifted = False, True
+    elif CS.vEgo >= TI_RE_LAT_ONLY_RESUME_MPS:
+      self.paused, self.lifted = False, False
+    elif CS.vEgo < TI_RE_LAT_ONLY_PAUSE_MPS and not self.lifted:
+      self.paused = True
+    return self.paused and not active
 
 
 def _cue(alert_type, text1, text2, seconds):
@@ -80,8 +124,10 @@ class AolCues:
   On:  the accepted intent's lateralArmed rose while disengaged (the startup arm, a MAIN press), and lateral then became
        active for the first time: one cue per arm. Engagement arms are silent (the engage chime covers them), and the
        pull-away after a stop is not an arm (the latch is held), so it is silent too.
-  Off: lateralArmed fell while disengaged with MAIN on, lateral was active within AOL_OFF_RECENT_NS, no IMMEDIATE or
-       SOFT disable event explains it (those show their own alert) and no MAIN/LKAS press just did it.
+  Off: lateralArmed fell while disengaged with MAIN on, in D with valid CAN, lateral was active within
+       AOL_OFF_RECENT_NS (a lateral-only pause that began while steering counts, see `held`), no IMMEDIATE or SOFT
+       disable event explains it (those show their own alert) and no MAIN/LKAS press just did it. Not in P/N/R and not
+       on a CAN loss: switching the car off is not a drop the driver needs to hear about.
   A cue waits (at most AOL_CUE_DEFER_NS) while any other alert that is LOW or above, or sounds, is up, and a shown
   cue is retired as soon as one appears: it never sits above or replaces a safety alert.
   """
@@ -97,19 +143,24 @@ class AolCues:
     return any(a.priority >= Priority.LOW or a.audible_alert != AudibleAlert.none or a.alert_status != AlertStatus.normal or
                a.visual_alert != VisualAlert.none for a in alerts if a.alert_type not in (AOL_ON_ALERT, AOL_OFF_ALERT))
 
-  def update(self, alerts, clear_event_types, *, CS, intent, enabled, lateral_active, events, entries, frame, now_ns):
+  def update(self, alerts, clear_event_types, *, CS, intent, enabled, lateral_active, events, entries, frame, now_ns,
+             held=False):
     from openpilot.starpilot.aol.intent import ButtonType as Button
     if any(event.type in (Button.mainCruise, Button.lkas) for event in CS.buttonEvents):
       self.toggle_ns = now_ns
-    if lateral_active:
+    if lateral_active or (held and self.armed and self.last_active_ns and now_ns - self.last_active_ns <= AOL_OFF_RECENT_NS):
+      # a lateral-only pause (LateralOnlyGate) that began while steering still counts as steering: a drop when the car
+      # pulls away again (the panda refusing a token lost at the stop) gets its Off cue
       self.last_active_ns = now_ns
+    steering_expected = bool(CS.cruiseState.available and CS.canValid and not CS.canTimeout and
+                             CS.gearShifter == structs.CarState.GearShifter.drive)
     if intent is not None:
       armed = bool(intent.lateralArmed)
       if armed and not self.armed:
         self.on_pending, self.due = not enabled, None
       elif not armed and self.armed:
         self.on_pending, self.due = False, None
-        if (not enabled and CS.cruiseState.available and self.last_active_ns and
+        if (not enabled and steering_expected and self.last_active_ns and
             now_ns - self.last_active_ns <= AOL_OFF_RECENT_NS and now_ns - self.toggle_ns > AOL_DRIVER_TOGGLE_NS and
             not events.contains(ET.IMMEDIATE_DISABLE) and not events.contains(ET.SOFT_DISABLE)):
           self.due = (AOL_OFF_ALERT, now_ns)
@@ -129,7 +180,7 @@ class AolCues:
       return alerts
     kind, since_ns = self.due
     still = (self.armed and lateral_active and not enabled if kind == AOL_ON_ALERT else
-             not self.armed and not enabled and CS.cruiseState.available)
+             not self.armed and not enabled and steering_expected)
     if not still or now_ns - since_ns > AOL_CUE_DEFER_NS:
       self.due = None
     elif not busy:

@@ -37,10 +37,26 @@ def stock_qualified(cp, *, marked_only=False):
           cp.safetyConfigs[0].safetyParam == 0 and cp.alternativeExperience in ((32,) if marked_only else (0, 32)))
 
 
+# Lateral-only output of the TI_RE car (always-on lateral while openpilot is not engaged): selfdrived withholds it after a
+# stop, below TI_RE_LAT_ONLY_PAUSE_MPS, outside D and with a door open or the driver's belt unlatched, and gives it back by
+# itself at TI_RE_LAT_ONLY_RESUME_MPS in D (starpilot/car/mazda/selfdrive_hooks.py LateralOnlyGate; a MAIN press while
+# rolling lifts the pause until then); engaged steering is not gated. The TI can otherwise steer from 0.1 km/h with up to
+# 700 counts (parking lots, a wheel pre-turned at a light). Card keeps the latch through a refused or missing grant
+# meanwhile (temporary_restriction): the panda still blocks output.
+TI_RE_LAT_ONLY_RESUME_MPS = 3.0  # about 7 mph
+TI_RE_LAT_ONLY_PAUSE_MPS = 2.0   # about 4.5 mph; once steering, it continues down to this
+
+
 def temporary_restriction(cp, state):
   return bool(state is not None and qualified(cp, marked_only=True) and state.canValid and not state.canTimeout and
               not state.steerFaultPermanent and (state.gearShifter != structs.CarState.GearShifter.drive or
-                                                 state.steerFaultTemporary or state.standstill or (cp.minSteerSpeed > 0 and state.vEgo < cp.minSteerSpeed)))
+                                                 state.steerFaultTemporary or state.standstill or (cp.minSteerSpeed > 0 and state.vEgo < cp.minSteerSpeed) or
+                                                 ti_re_lateral_only_restricted(cp, state)))
+
+
+def ti_re_lateral_only_restricted(cp, state):
+  return bool(ti_re_qualified(cp, marked_only=True) and
+              (state.vEgo < TI_RE_LAT_ONLY_RESUME_MPS or state.doorOpen or state.seatbeltUnlatched))
 
 
 NATIVE_GRANT_GRACE_NS = 200_000_000
