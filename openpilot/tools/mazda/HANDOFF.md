@@ -159,6 +159,26 @@ alerts panel with its "Acknowledge Excessive Actuation" button is not part of th
   `Offroad_ExcessiveActuation` over SSH). It goes onroad at the next ignition.
 
 
+## The shutdown tail: no "CAN Bus Disconnected" after switching the car off (2026-12-15, branch `sp7-cand-d`)
+
+The harness ignition line stays high 52-174 s after the car is switched off, so the device stays onroad while the car's
+ECUs go quiet within about half a second, and "CAN Bus Disconnected: Likely Faulty Cable" showed for the whole tail at
+every park (45: 151 s, 4f: 53 s; bugs-logs finding 5). That teaches the driver to ignore it when it is real (45--16
+06:41:21, the TI reboot at 17 mph).
+
+- For param 265 selfdrived drops canBusMissing and canError (`selfdrive_hooks.ParkedOffTail`, one guarded call in
+  `selfdrived.step` right after `update_events`) once every panda has shown ignitionCan false for 0.2 s
+  (`PARKED_OFF_DWELL_NS`; the car says ignition off on CAN, 0x9E 6 -> 2, before going quiet), in P at a standstill (the
+  carState kept from before the CAN went quiet), never while enabled, and for at most 300 s (`PARKED_OFF_MAX_NS`), after
+  which a cable fault with the car on shows again. When the device goes offroad is unchanged (hardwared, from the ignition
+  line); controlsMismatch and every other event stay.
+- 0.2 s, not 2 s: the alert's 1 s creation delay ran out 0.47-1.5 s after ignitionCan fell (41--16 06:43:27.0, 45--16
+  06:41:41.3, 4f--14 20:15:04.4), so with 2 s it would still flash for 0.5-1.5 s at every park. Replayed on those three
+  parks (`logs/tools/build-arming/tail_replay.py`): shown 151/73/53 s without the filter, never with it; the 45--16 mid-drive
+  alert is unchanged.
+- **First drive:** switch the car off in P: the screen stays on for a minute or two without "CAN Bus Disconnected".
+
+
 ## StarPilot 7: the first drives and what changed after them (2026-11-25, PC session)
 
 The owner's findings after the first sp7 drives (routes `0000000a--0fb6848ddf` and `0000000b--62399ad21f`, 7 min

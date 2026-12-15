@@ -10,6 +10,7 @@ selfdrived builds it once (make_selfdrive_hooks, None for every other brand) and
   - aol_cues:       always-on lateral of the Torque Interceptor + radar emulation car (safety param 265): one
                     "Steering Assist On" / "Steering Assist Off" cue per automatic arm or unexplained drop (AolCues)
   - lateral_only_inhibit: the same car's lateral-only output gate in _decide_aol_axes (LateralOnlyGate)
+  - parked_off_events: the same car's shutdown tail, no CAN-loss alert once it is switched off in P (ParkedOffTail)
 
 MazdaHornBookmark is read once, at construction, as before.
 """
@@ -31,6 +32,14 @@ AOL_OFF_RECENT_NS = 2_000_000_000            # Off only when lateral was active 
 AOL_CUE_DEFER_NS = 3_000_000_000             # a cue held back by another alert is dropped after this
 AOL_DRIVER_TOGGLE_NS = 1_000_000_000         # a MAIN/LKAS press this recent explains a drop (a mapped AOL toggle)
 
+# Shutdown tail (ParkedOffTail). The harness ignition line stays high 52-174 s after the car is switched off, so the device
+# stays onroad and showed "CAN Bus Disconnected: Likely Faulty Cable" for all of it at every park. The car says ignition
+# off on CAN first (0x9E, which the panda reads into pandaStates.ignitionCan); the alert came 0.47-1.5 s after
+# ignitionCan fell (41--16 06:43:26.53 -> 27.00, 45--16 06:41:40.80 -> 41.32, 4f--14 20:15:02.92 -> 04.43).
+PARKED_OFF_DWELL_NS = 200_000_000            # ignitionCan false this long (two pandaStates) before the CAN alerts go
+PARKED_OFF_MAX_NS = 300_000_000_000          # and never for longer: a cable fault with the car on still shows after this
+PARKED_OFF_EVENTS = (EventName.canBusMissing, EventName.canError)
+
 
 class MazdaSelfdrive:
   def __init__(self, CP, params):
@@ -40,6 +49,7 @@ class MazdaSelfdrive:
     self.hybrid_choice = False
     self.aol_cue = AolCues() if ti_re_qualified(CP, marked_only=True) else None
     self.lateral_only_gate = LateralOnlyGate() if ti_re_qualified(CP, marked_only=True) else None
+    self.parked_off = ParkedOffTail() if ti_re_qualified(CP, marked_only=True) else None
     self.refresh(params)
 
   def refresh(self, params) -> None:
@@ -68,6 +78,11 @@ class MazdaSelfdrive:
       return alerts
     held = self.lateral_only_gate is not None and self.lateral_only_gate.paused
     return self.aol_cue.update(alerts, clear_event_types, held=held, **kwargs)
+
+  def parked_off_events(self, events, CS, sm, *, enabled: bool, now_ns: int) -> bool:
+    """selfdrived.step, right after update_events: drop the CAN-loss events while the car is switched off in P (the
+    shutdown tail, ParkedOffTail). True when it dropped them. TI_RE only."""
+    return self.parked_off is not None and self.parked_off.update(events, CS, sm, enabled=enabled, now_ns=now_ns)
 
   def lateral_only_inhibit(self, CS, *, active: bool, armed: bool | None = None) -> bool:
     """selfdrived._decide_aol_axes' lateral_inhibit: True withholds lateral-only output (LateralOnlyGate). Never while
@@ -108,6 +123,33 @@ class LateralOnlyGate:
     elif CS.vEgo < TI_RE_LAT_ONLY_PAUSE_MPS and not self.lifted:
       self.paused = True
     return self.paused and not active
+
+
+class ParkedOffTail:
+  """The car switched off in P while the harness ignition still holds the device onroad: canBusMissing and canError are
+  dropped once every pandaStates panda has shown ignitionCan false for PARKED_OFF_DWELL_NS, in P at a standstill (the
+  carState kept from before the CAN went quiet), never while openpilot is enabled, and for at most PARKED_OFF_MAX_NS.
+  Their alerts were "CAN Bus Disconnected: Likely Faulty Cable" and "Unknown Vehicle Variant". When the device goes
+  offroad is unchanged (hardwared, from the ignition line); controlsMismatch and every other event are kept."""
+  def __init__(self):
+    self.off_since_ns = 0
+
+  def update(self, events, CS, sm, *, enabled: bool, now_ns: int) -> bool:
+    try:
+      pandas = sm['pandaStates']
+      ignition_off = bool(sm.seen['pandaStates'] and sm.alive['pandaStates'] and len(pandas) and
+                          not any(panda.ignitionCan for panda in pandas))
+    except (AttributeError, KeyError, TypeError, IndexError):
+      ignition_off = False
+    parked = CS.gearShifter == structs.CarState.GearShifter.park and CS.standstill
+    if not (ignition_off and parked and not enabled):
+      self.off_since_ns = 0
+      return False
+    self.off_since_ns = self.off_since_ns or now_ns
+    if not PARKED_OFF_DWELL_NS <= now_ns - self.off_since_ns <= PARKED_OFF_MAX_NS:
+      return False
+    events.events = [event for event in events.names if event not in PARKED_OFF_EVENTS]
+    return True
 
 
 def _cue(alert_type, text1, text2, seconds):

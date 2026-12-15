@@ -103,7 +103,8 @@ def test_selfdrived_calls_every_hook():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
             isinstance(node.func.value, (ast.Attribute, ast.Name)) and
             getattr(node.func.value, 'attr', getattr(node.func.value, 'id', None)) == 'mazda_hooks'}
-  assert called == {'filter_events', 'horn_bookmarks', 'planner_mode', 'refresh', 'aol_cues', 'lateral_only_inhibit'}
+  assert called == {'filter_events', 'horn_bookmarks', 'planner_mode', 'refresh', 'aol_cues', 'lateral_only_inhibit',
+                    'parked_off_events'}
 
 
 def _hook_site(hook):

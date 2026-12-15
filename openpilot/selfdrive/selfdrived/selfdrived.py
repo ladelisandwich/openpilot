@@ -2185,6 +2185,9 @@ class SelfdriveD:
     finally:
       self.event_input_refresh_pending = False
     CS = self.event_car_state
+    if self.mazda_hooks is not None:
+      # Mazda TI + radar emulation switched off in P: no CAN-loss alert for the harness ignition's 1-3 min tail
+      self.mazda_hooks.parked_off_events(self.events, CS, self.sm, enabled=self.enabled, now_ns=time.monotonic_ns())
     if max(self.car_event_sample_count, len(getattr(self, 'car_state_samples', ()))) > 1 and any(self.events.contains(kind) for kind in (
         ET.USER_DISABLE, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE)):
       # A queued enable cannot override a cancellation or pedal edge in this batch.
