@@ -331,9 +331,9 @@ class CarController(CarControllerBase):
       virtual_resume_sent = False
 
       if radar_emulation:
-        # openpilot owns CRZ_CTRL here, so a cancel is done by dropping the synthetic
-        # ACC-active state rather than spamming CRZ_BTNS. A RES press is still needed
-        # to ask the chassis to release the HOLD latch after a full stop.
+        # openpilot owns CRZ_CTRL here. Inactive frames alone do not drop the car's cruise (hybrid.MrccSwitch, route
+        # 00000028): with the Torque Interceptor pcm_cruise.py presses CANCEL for that, other configurations still only
+        # send them. A RES press is still needed to ask the chassis to release the HOLD latch after a full stop.
         self.brake_counter = 0
         if CS.out.standstill and CC.cruiseControl.resume and not hazards and self.frame % 5 == 0:
           can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.RESUME))
