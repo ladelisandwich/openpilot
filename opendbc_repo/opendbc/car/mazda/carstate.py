@@ -3,11 +3,17 @@ from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.values import CarControllerParams, DBC, LKAS_LIMITS, MazdaSafetyFlags, TI_STATE
-from opendbc.car.mazda.stock_aol import qualified
+from opendbc.car.mazda.stock_aol import qualified, ti_re_qualified
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
 
+# A wheel in WHEEL_SPEEDS at raw 0xFFFE or 0xFFFF (555.34 / 555.35 km/h, 154.26 m/s) is no speed at all. Seen only in
+# park with the engine off, in all 217 rlogs: a 60-70 ms burst in the shutdown tail (routes 0d, 41 and 45), all four
+# wheels at 0xFFFE for six frames and then 0xFFFF, between frames at 0 km/h (once 20 ms at a boot, route 0e). vEgo read
+# 154.26 m/s for those frames.
+WHEEL_SPEED_INVALID_RAW = 0xFFFE
+WHEELS = ("FL", "FR", "RL", "RR")
 CRZ_BUTTONS = ("CAN_OFF", "RES", "SET_P", "SET_M", "DISTANCE_LESS", "DISTANCE_MORE", "MODE_X", "MODE_Y", "TJA_BUTTON")
 
 
@@ -43,6 +49,9 @@ class CarState(CarStateBase):
     self.crz_btns_pressed = False
     self.crz_btns_age_ns = 0
     self.pedals_age_ns = 0
+    # the fork's Torque Interceptor with radar emulation: a wheel speed of raw 0xFFFE/0xFFFF holds the last real one
+    self.hold_invalid_wheel_speeds = ti_re_qualified(CP)
+    self.wheel_speeds_last = (0.0, 0.0, 0.0, 0.0)
     self.acc_active_last = False
     self.lkas_allowed_speed = False
     self.cam_lkas = 0
@@ -108,12 +117,13 @@ class CarState(CarStateBase):
     self.cancel_button = cp.vl["CRZ_BTNS"]["CAN_OFF"]
     self.las_button = int(cp.vl["MSG_05"]["LAS_BUTTON"] == 1)
 
-    self.parse_wheel_speeds(ret,
-      cp.vl["WHEEL_SPEEDS"]["FL"],
-      cp.vl["WHEEL_SPEEDS"]["FR"],
-      cp.vl["WHEEL_SPEEDS"]["RL"],
-      cp.vl["WHEEL_SPEEDS"]["RR"],
-    )
+    wheels = tuple(cp.vl["WHEEL_SPEEDS"][w] for w in WHEELS)
+    if self.hold_invalid_wheel_speeds:
+      if any(round((v + 100.) * 100.) >= WHEEL_SPEED_INVALID_RAW for v in wheels):
+        wheels = self.wheel_speeds_last
+      else:
+        self.wheel_speeds_last = wheels
+    self.parse_wheel_speeds(ret, *wheels)
 
     # Match panda speed reading
     speed_kph = cp.vl["ENGINE_DATA"]["SPEED"]
