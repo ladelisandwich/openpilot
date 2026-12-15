@@ -1350,6 +1350,11 @@ class SelfdriveD:
       # Saturation is already ignored during override; retire its held presentation too.
       alerts = [alert for alert in alerts if alert.alert_type != 'steerSaturated/warning']
       self.AM.alerts.pop('steerSaturated/warning', None)
+    if self.mazda_hooks is not None:
+      # Mazda TI + radar emulation always-on lateral: "Steering Assist On/Off" cues, never over a safety alert
+      alerts = self.mazda_hooks.aol_cues(alerts, clear_event_types, CS=CS, intent=self.aol_last_intent, enabled=self.enabled,
+                                         lateral_active=self.aol_axis_decision.lateral_active, events=self.events,
+                                         entries=tuple(self.AM.alerts.values()), frame=self.sm.frame, now_ns=now_ns)
     from openpilot.starpilot.audio.departure_alert import protect_safety_alerts
     retained = ()
     if departure:

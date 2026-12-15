@@ -43,6 +43,12 @@ def temporary_restriction(cp, state):
                                                  state.steerFaultTemporary or state.standstill or (cp.minSteerSpeed > 0 and state.vEgo < cp.minSteerSpeed)))
 
 
+NATIVE_GRANT_GRACE_NS = 200_000_000
+# The TI_RE boot grant waits for the host's first lateral request, grants it as pending and permits only on a strictly
+# later request (mazda_stock_aol.h): two pandad 10 Hz cycles plus a PEDALS frame, about 120-220 ms, which raced 200 ms.
+TI_RE_NATIVE_GRANT_GRACE_NS = 400_000_000
+
+
 def native_observation(native, *, latched, panda_ready, restricted, now_ns, pending_since_ns):
   lost = not panda_ready or native is None
   if not latched or lost or restricted:
@@ -50,4 +56,5 @@ def native_observation(native, *, latched, panda_ready, restricted, now_ns, pend
   if native.requestedLateral and native.lateralAllowed:
     return 0, False, False
   pending_since_ns = pending_since_ns or now_ns
-  return pending_since_ns, False, now_ns - pending_since_ns >= 200_000_000
+  grace = TI_RE_NATIVE_GRANT_GRACE_NS if getattr(native, 'safetyParam', 0) == TI_RE_SAFETY_PARAM else NATIVE_GRANT_GRACE_NS
+  return pending_since_ns, False, now_ns - pending_since_ns >= grace

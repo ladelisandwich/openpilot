@@ -87,6 +87,42 @@ verify.py pandad                           # prints the on-device pandad build s
   changes what the car is queried for at fingerprinting, which AOL depends on, so that needs a drive).
 
 
+## Always-on lateral: the startup arm and the driver's cues (2026-12-15, branch `sp7-cand-d`)
+
+From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3 and R12). Torque Interceptor + radar emulation only
+(`stock_aol.ti_re_qualified`, safety param 265): param 0 and every other car behave as before.
+
+- **Startup arm** (`starpilot/car/mazda/stock_intent.py`, `_ti_re_startup`). MAIN is already on when openpilot starts on this
+  car, and the boot's own transients (the safety-mode switch's canBusMissing/commIssue/controlsMismatch, the TI's CAN_TMO)
+  used up Dom's one startup arm on every drive (45--0 06:25:27.963), so lateral came only with the first SET, 40-254 s into
+  the drive. A disarming event now only restarts a dwell. Card arms once all of these held for 1.0 s
+  (`TI_RE_STARTUP_DWELL_NS`): the idle native/axis readiness proof, CAN valid, MAIN on and cruise not engaged, D, at least
+  4.5 m/s (`TI_RE_STARTUP_MIN_MPS`, about 10 mph), driver torque at most 15 TI counts (`TI_RE_STARTUP_MAX_DRIVER_TORQUE`, the
+  engaged driver allowance), no steer, ACC or host fault, CANCEL not held; and no pedal at the arm itself (the panda grants
+  its boot token only with no pedal). Not steeringPressed: the TI's 6-count threshold is crossed by hands just guiding the
+  wheel (85 % of the frames at the arm speed in 45--0, 79 % in 41--0), and with it neither drive start would have armed.
+  Replays (`inv-aol-always/card_intent_replay.py`, STARTUP=1): 45--0 arms at 06:25:36.66, 41--0 at 06:27:01.81.
+- **Retries.** When the panda refuses before it ever granted (its boot grant waits through a pedal, so a foot on the gas at
+  its PEDALS frame refuses this arm, not the next), card re-arms up to 3 times (`TI_RE_STARTUP_RETRIES`), at least 2 s apart.
+  Any grant, MAIN off, engagement, AOL turned off or mapped to a button, or a permanent fault ends the retries.
+- **Grace.** `stock_aol.native_observation` waits 400 ms (`TI_RE_NATIVE_GRANT_GRACE_NS`) for param 265 instead of 200 ms: the
+  boot grant permits only on a strictly later request, two pandad cycles plus a PEDALS frame (120-220 ms).
+- **Known limit.** A RES or SET press with MAIN on that does not engage (SET below MRCC's 19 mph floor) uses up the panda's
+  boot grant (`mazda_stock_aol.h`, the 0x9D branch). The startup arm is then refused, its retries end, and lateral needs a
+  MAIN cycle or a SET above 19 mph, as before. A device reboot while driving with MAIN on gets a new boot grant: lateral arms
+  after readiness and 1 s steady.
+- **Cues** (`starpilot/car/mazda/selfdrive_hooks.py` `AolCues`, one guarded call in `selfdrived.update_alerts`). "Steering
+  Assist On" (small, prompt, 1.5 s) the first time lateral becomes active after an arm made while disengaged (the startup
+  arm, a MAIN press, also one made at a stop that steers only once moving); engagement arms and pull-aways are silent.
+  "Steering Assist Off / Cycle MAIN or press SET to resume" (mid, prompt, 2 s: the shell draws a second line only for mid)
+  when the latch drops while disengaged with MAIN on, lateral active within 2 s, no immediate or soft-disable event (they
+  show their own alert) and no MAIN/LKAS press. Both are LOW-priority ad-hoc alerts (no EventName, no schema change); a cue
+  waits up to 3 s while any other alert that is LOW or above, or sounds, is up, and a shown cue is retired when one appears.
+- The `stock_aol.py` edit changes FLM's steering-compatibility token; moot while learning is off for this car.
+- **First drive:** the On chime about 1 s after reaching 10 mph with no pedal and light hands; with the foot on the gas it
+  waits for the lift-off. MAIN off and on again: the On chime once lateral is active.
+
+
 ## StarPilot 7: the first drives and what changed after them (2026-11-25, PC session)
 
 The owner's findings after the first sp7 drives (routes `0000000a--0fb6848ddf` and `0000000b--62399ad21f`, 7 min

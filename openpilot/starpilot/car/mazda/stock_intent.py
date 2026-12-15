@@ -1,7 +1,21 @@
 from opendbc.car import structs
-from opendbc.car.mazda.stock_aol import qualified
+from opendbc.car.mazda.stock_aol import qualified, ti_re_qualified
 from openpilot.selfdrive.car.cruise import CRUISE_LONG_PRESS
 from openpilot.starpilot.aol.intent import AolCardIntent, AOL_TOGGLE, ButtonType
+
+# Startup arm of the Torque Interceptor + radar emulation car (safety param 265, stock_aol.ti_re_qualified). MAIN is
+# on before openpilot starts on this car, and every boot brings transients that are not the driver's doing: the
+# safety-mode switch's canBusMissing/commIssue/controlsMismatch and the TI's CAN_TMO (41--0 06:26:50.8, 45--0
+# 06:25:27.9). They no longer use up the arm; it waits for a steady, healthy drive and then requests lateral once.
+# The panda decides with its own one boot grant (mazda_stock_aol.h: moving, no pedal, a fresh host request).
+TI_RE_STARTUP_MIN_MPS = 4.5                  # about 10 mph
+TI_RE_STARTUP_DWELL_NS = 1_000_000_000       # every startup condition held this long, on card's clock
+TI_RE_STARTUP_RETRIES = 3                    # re-arms after a refused startup arm, only while the panda never granted
+TI_RE_STARTUP_RETRY_GAP_NS = 2_000_000_000   # between two startup arms
+# No arm while the driver turns the wheel harder than openpilot's own command yields to (the engaged
+# CarControllerParams.STEER_DRIVER_ALLOWANCE). Not steeringPressed: the TI's 6-count threshold is crossed by hands just
+# guiding the wheel, which read 8-16 counts in town (true in 85 % of the frames at the arm speed in 45--0, 79 % in 41--0).
+TI_RE_STARTUP_MAX_DRIVER_TORQUE = 15
 
 
 class MazdaStockCardIntent(AolCardIntent):
@@ -20,6 +34,13 @@ class MazdaStockCardIntent(AolCardIntent):
     self.main_pulse = False
     self.cancel_held = False
     self.cancel_ticks = 0
+    # TI_RE startup arm (_ti_re_startup): arms made this drive, the last one's time, whether the latch is still the
+    # one it set, and whether retries are over (MAIN off, engagement, a panda grant, a permanent fault, the settings)
+    self.startup_arms = 0
+    self.startup_arm_ns = 0
+    self.startup_latched = False
+    self.startup_closed = False
+    self.startup_clear_count = 0  # latch_clear_count after the previous update: a drop recorded since then has a reason
 
   def observe_startup_readiness(self, sm, CS, *, native, panda_ready, now_ns, producer):
     from openpilot.starpilot.aol.intent import disarming_fault
@@ -27,6 +48,10 @@ class MazdaStockCardIntent(AolCardIntent):
     from openpilot.starpilot.aol.transport_pause import _healthy_transport_native, availability_only
 
     self.startup_native_ready = False
+    ti_re = ti_re_qualified(self.cp, marked_only=True)
+    if (ti_re and self.startup_arms and native is not None and native.requestedLateral and native.lateralAllowed and
+        native.observedMonoTime >= self.startup_arm_ns):
+      self.startup_closed = True  # the panda granted after a startup arm: no retry from here on
     if not self.startup_main_pending or not qualified(self.cp, marked_only=True):
       return
     if CS.steerFaultPermanent or CS.accFaulted:
@@ -39,7 +64,12 @@ class MazdaStockCardIntent(AolCardIntent):
       events = sm['onroadEvents']
       faults = [event for event in events if disarming_fault([event], CS)]
       if events_current and faults and not availability_only(faults):
-        self.startup_main_pending = False
+        if ti_re:
+          # TI_RE: a disarming event (the boot transients above) only restarts the steady-drive dwell
+          self.startup_binding = None
+          self.startup_main_source_ns = 0
+        else:
+          self.startup_main_pending = False
         return
       axis = sm['aolAxisState']
       native = (_healthy_transport_native(sm, self.cp, CS, str(axis.sessionId), now_ns, native)
@@ -131,7 +161,8 @@ class MazdaStockCardIntent(AolCardIntent):
       self.cancel_ticks = 0
       self.main_neutral = False
     startup_main = False
-    if self.startup_main_pending and healthy:
+    ti_re = ti_re_qualified(self.cp, marked_only=True)
+    if self.startup_main_pending and healthy and not ti_re:
       eligible = bool(available and not state.cruiseState.enabled and self.settings.enabled and
         self.main_action != AOL_TOGGLE and self.lkas_action != AOL_TOGGLE and
         not state.steerFaultPermanent and not state.accFaulted and
@@ -155,9 +186,63 @@ class MazdaStockCardIntent(AolCardIntent):
       self._last_latch_edge_ns = kwargs.get('now_ns', 0)
     if not available:
       self.allowed_latch = False
+    if ti_re:
+      self._ti_re_startup(state, healthy=healthy, available=available, now_ns=kwargs.get('now_ns', 0),
+                          fault_active=kwargs.get('fault_active'))
     if self.cancel_held:
       self.cancel_ticks += 1
       if self.cancel_ticks == CRUISE_LONG_PRESS:
         self.cancel_action(self.settings.cancel_actions[1])
       elif self.cancel_ticks == CRUISE_LONG_PRESS * 5:
         self.cancel_action(self.settings.cancel_actions[2])
+
+  def _startup_ended(self, state, available) -> bool:
+    """What ends the startup arm for good, as for param 0: MAIN off (its own edge arms), engagement (its arm takes
+    over), AOL off or mapped to a button, a permanent fault, or a held CANCEL that has an action."""
+    return bool(not available or state.cruiseState.enabled or not self.settings.enabled or
+                self.main_action == AOL_TOGGLE or self.lkas_action == AOL_TOGGLE or
+                state.steerFaultPermanent or state.accFaulted or (self.cancel_held and any(self.settings.cancel_actions)))
+
+  def _ti_re_startup(self, state, *, healthy, available, now_ns, fault_active) -> None:
+    """TI_RE startup arm, after the base update: arm once every startup condition has held for
+    TI_RE_STARTUP_DWELL_NS with no pedal pressed at the arm itself; re-arm (at most TI_RE_STARTUP_RETRIES times,
+    TI_RE_STARTUP_RETRY_GAP_NS apart) when the panda refused the arm before it ever granted, because its boot grant
+    survives a refusal (a pedal pressed before its first PEDALS frame after the request)."""
+    recorded = self.latch_clear_count != self.startup_clear_count
+    self.startup_clear_count = self.latch_clear_count
+    if self.startup_latched and not self.allowed_latch:
+      self.startup_latched = False
+      if (recorded and self.latch_clear_reason == 'native_rejection' and available and not self.startup_closed and
+          self.startup_arms <= TI_RE_STARTUP_RETRIES):
+        self.startup_main_pending = True
+        self.startup_main_source_ns = 0
+    if not self.startup_main_pending:
+      if self.startup_arms and healthy and self._startup_ended(state, available):
+        self.startup_closed = True
+      return
+    if not healthy:
+      self.startup_main_source_ns = 0
+      return
+    if self._startup_ended(state, available):
+      self.startup_main_pending = False
+      self.startup_closed = True
+      self.startup_main_source_ns = 0
+      return
+    steady = bool(self.startup_native_ready and not fault_active and not self._fault_inhibit and now_ns > 0 and
+                  state.gearShifter == structs.CarState.GearShifter.drive and state.vEgo >= TI_RE_STARTUP_MIN_MPS and
+                  abs(state.steeringTorque) <= TI_RE_STARTUP_MAX_DRIVER_TORQUE and not state.steerFaultTemporary and
+                  not self.cancel_held)
+    if not steady:
+      self.startup_main_source_ns = 0
+    elif not self.startup_main_source_ns:
+      self.startup_main_source_ns = now_ns
+    elif (now_ns - self.startup_main_source_ns >= TI_RE_STARTUP_DWELL_NS and
+          (not self.startup_arms or now_ns - self.startup_arm_ns >= TI_RE_STARTUP_RETRY_GAP_NS) and
+          not state.brakePressed and not state.gasPressed):
+      self.startup_main_pending = False
+      self.startup_main_source_ns = 0
+      self.startup_arms += 1
+      self.startup_arm_ns = now_ns
+      self.startup_latched = True
+      self.allowed_latch = True
+      self._last_latch_edge_ns = now_ns

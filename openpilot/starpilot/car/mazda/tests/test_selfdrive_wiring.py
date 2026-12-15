@@ -103,7 +103,7 @@ def test_selfdrived_calls_every_hook():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
             isinstance(node.func.value, (ast.Attribute, ast.Name)) and
             getattr(node.func.value, 'attr', getattr(node.func.value, 'id', None)) == 'mazda_hooks'}
-  assert called == {'filter_events', 'horn_bookmarks', 'planner_mode', 'refresh'}
+  assert called == {'filter_events', 'horn_bookmarks', 'planner_mode', 'refresh', 'aol_cues'}
 
 
 def _hook_site(hook):
@@ -158,3 +158,215 @@ def test_selfdrived_drops_tcs_off_before_adding_the_car_events():
     drive = NS(mazda_hooks=MazdaSelfdrive(cx9(), FakeParams(MazdaTcsOffAlert=alert)), events=Events())
     add(drive, [messaging.log.OnroadEvent.new_message(name=name).as_reader() for name in (EventName.espDisabled, EventName.doorOpen)])
     assert sorted(drive.events.names) == sorted(expected)  # Events keeps them sorted
+
+
+# ---- always-on lateral cues (TI + radar emulation, safety param 265) ----------------------------------------------------
+
+def ti_re():
+  from opendbc.car.mazda.stock_aol import TI_RE_SAFETY_PARAM
+  cp = cx9()
+  cp.openpilotLongitudinalControl = cp.pcmCruise = True
+  cp.transmissionType = structs.CarParams.TransmissionType.automatic
+  cp.fingerprintSource = structs.CarParams.FingerprintSource.fw
+  cp.alternativeExperience = 32
+  cp.safetyConfigs = [structs.CarParams.SafetyConfig(safetyModel=structs.CarParams.SafetyModel.mazda, safetyParam=TI_RE_SAFETY_PARAM)]
+  return cp
+
+
+def events_of(names):
+  events = Events()
+  for name in names:
+    events.add(name)
+  return events
+
+
+def car_state(main=True, buttons=()):
+  cs = structs.CarState(canValid=True)
+  cs.cruiseState.available = main
+  cs.buttonEvents = [structs.CarState.ButtonEvent(type=b, pressed=True) for b in buttons]
+  return cs.as_reader()
+
+
+class Cues:
+  """AolCues fed as selfdrived feeds it, one 10 ms step at a time; records the cue alerts it adds."""
+  def __init__(self):
+    from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+    self.hooks = MazdaSelfdrive(ti_re(), FakeParams())
+    self.am, self.frame, self.now, self.cues = AlertManager(), 0, 10_000_000_000, []
+
+  def step(self, armed, active, *, enabled=False, main=True, events=(), alerts=(), buttons=(), seconds=0.01):
+    for _ in range(max(1, round(seconds * 100))):
+      self.frame += 1
+      self.now += 10_000_000
+      clear = set()
+      out = self.hooks.aol_cues(list(alerts), clear, CS=car_state(main, buttons), intent=NS(lateralArmed=armed),
+                                enabled=enabled, lateral_active=active, events=events_of(events),
+                                entries=tuple(self.am.alerts.values()), frame=self.frame, now_ns=self.now)
+      added = [a for a in out if a.alert_type.startswith('mazdaAol')]
+      self.cues += [a.alert_text_1 for a in added]
+      self.am.add_many(self.frame, out)
+      self.am.process_alerts(self.frame, clear)
+    return self.am.current_alert
+
+
+def test_aol_cues_exist_only_for_ti_re():
+  assert MazdaSelfdrive(cx9(), FakeParams()).aol_cue is None
+  assert MazdaSelfdrive(ti_re(), FakeParams()).aol_cue is not None
+  hooks = MazdaSelfdrive(cx9(), FakeParams())
+  assert hooks.aol_cues(['x'], set(), CS=None, intent=None, enabled=False, lateral_active=False, events=None,
+                        entries=(), frame=0, now_ns=0) == ['x']
+
+
+def test_one_on_cue_per_automatic_arm_and_none_at_pull_away():
+  from openpilot.selfdrive.selfdrived.events import AlertSize, AudibleAlert, Priority
+  c = Cues()
+  c.step(False, False, seconds=1)
+  c.step(True, False, seconds=0.3)       # the startup arm or a MAIN press; the panda grants ~0.2 s later
+  alert = c.step(True, True)
+  assert c.cues == ['Steering Assist On']
+  assert (alert.alert_text_1, alert.alert_size, alert.priority, alert.audible_alert) == \
+         ('Steering Assist On', AlertSize.small, Priority.LOW, AudibleAlert.prompt)
+  c.step(True, True, seconds=5)
+  c.step(True, False, seconds=20)        # stopped: lateral output pauses, the latch is held
+  c.step(True, True, seconds=5)          # pulling away: steering resumes by itself
+  assert c.cues == ['Steering Assist On']
+  assert c.step(True, True, seconds=2).alert_text_1 == ''  # 1.5 s, then gone
+
+
+def test_on_cue_waits_for_the_first_activation_after_a_main_press_at_a_stop():
+  c = Cues()
+  c.step(True, False, seconds=60)        # MAIN pressed at a red light: armed, no lateral until the car moves
+  c.step(True, True)
+  assert c.cues == ['Steering Assist On']
+
+
+def test_engaged_arms_are_silent():
+  c = Cues()
+  c.step(True, False, enabled=True, seconds=0.2)  # SET engages; card arms the latch from the engagement
+  c.step(True, True, enabled=True, seconds=5)
+  c.step(True, True, enabled=False, seconds=5)    # brake: disengaged, lateral continues on the same latch
+  assert c.cues == []
+
+
+def test_off_cue_only_on_an_unexplained_drop_with_main_on():
+  from openpilot.selfdrive.selfdrived.events import AlertSize, Priority
+
+  def dropped(**kwargs):
+    c = Cues()
+    c.step(True, True, enabled=True, seconds=1)  # armed by the engagement (silent), then disengaged: lateral continues
+    c.step(True, True, seconds=1)
+    alert = c.step(False, False, **kwargs)
+    return c, alert
+  c, alert = dropped()
+  assert c.cues == ['Steering Assist Off']
+  assert (alert.alert_text_2, alert.alert_size, alert.priority) == ('Cycle MAIN or press SET to resume', AlertSize.mid, Priority.LOW)
+  assert dropped(main=False)[0].cues == []                                   # MAIN off: the driver's own action
+  assert dropped(enabled=True)[0].cues == []                                 # engaged: the state machine speaks
+  assert dropped(events=[EventName.controlsMismatch])[0].cues == []          # immediate disable has its own alert
+  assert dropped(events=[EventName.doorOpen])[0].cues == []                  # soft disable has its own alert
+  assert dropped(buttons=[structs.CarState.ButtonEvent.Type.lkas])[0].cues == []  # a mapped AOL toggle
+  c = Cues()
+  c.step(True, True, enabled=True, seconds=1)
+  c.step(True, False, seconds=2.5)       # lateral not active for longer than 2 s (e.g. stopped, or a refused arm)
+  c.step(False, False)
+  assert c.cues == []
+
+
+def test_cues_never_sit_above_or_replace_a_safety_alert():
+  from openpilot.selfdrive.selfdrived.events import Alert, AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
+  safety = Alert("TAKE CONTROL IMMEDIATELY", "Controls Mismatch", AlertStatus.critical, AlertSize.full, Priority.HIGHEST,
+                 VisualAlert.steerRequired, AudibleAlert.warningImmediate, 2.)
+  safety.alert_type, safety.event_type = 'controlsMismatch/immediateDisable', 'immediateDisable'
+  disengage = Alert("", "", AlertStatus.normal, AlertSize.none, Priority.MID, VisualAlert.none, AudibleAlert.disengage, .2)
+  disengage.alert_type, disengage.event_type = 'pcmDisable/userDisable', 'userDisable'
+  # an Off cue waits for the disengage chime of the brake that caused it, then shows
+  c = Cues()
+  c.step(True, True, enabled=True, seconds=1)
+  c.step(True, True, enabled=False, alerts=[disengage])
+  c.step(False, False, alerts=[disengage])
+  assert c.cues == []
+  assert c.step(False, False, seconds=0.3).alert_text_1 == 'Steering Assist Off' and c.cues == ['Steering Assist Off']
+  # an On cue due while a safety alert is up waits, and is dropped after 3 s
+  c = Cues()
+  c.step(True, False, seconds=0.2)
+  assert c.step(True, True, alerts=[safety], seconds=3.2).alert_type == safety.alert_type
+  assert c.step(True, True, seconds=2).alert_text_1 == '' and c.cues == []
+  # a shown cue is retired as soon as a safety alert appears, and does not come back after it
+  c = Cues()
+  c.step(True, False, seconds=0.2)
+  c.step(True, True)
+  assert c.cues == ['Steering Assist On']
+  assert c.step(True, True, alerts=[safety]).alert_type == safety.alert_type
+  assert c.step(True, True, seconds=2.5).alert_text_1 == '' and c.cues == ['Steering Assist On']  # safety's 2 s, then nothing
+
+
+class _Sources(dict):
+  def __init__(self, **data):
+    super().__init__(**data)
+    self.seen = self.valid = self.alive = dict.fromkeys(data, True)
+    self.logMonoTime = dict.fromkeys(data, 9_990_000_000)
+    self.recv_time = dict.fromkeys(data, 9.995)
+    self.frame = 1
+
+
+def _selfdrived(hooks):
+  """A SelfdriveD with just what update_alerts reads (cf. selfdrived/tests/test_force_stop_alert.py)."""
+  from unittest.mock import Mock
+  from openpilot.common.params import Params
+  from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+  from openpilot.selfdrive.selfdrived.events import ET
+  from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
+  from openpilot.starpilot.aol.runtime import AxisDecision
+  from openpilot.starpilot.controllers.mode_actions import SwitchbackCooldown
+  from openpilot.starpilot.longitudinal.force_stop_alert import HoldAlertState
+  drive = SelfdriveD.__new__(SelfdriveD)
+  drive.CP = ti_re()
+  drive.enabled, drive.personality, drive.is_metric = False, messaging.log.LongitudinalPersonality.standard, False
+  vars(drive)['state_machine'] = NS(current_alert_types=[ET.PERMANENT], soft_disable_timer=0)
+  drive.events, drive.AM = Events(), AlertManager()
+  names = ('deviceState', 'modelV2', 'longitudinalPlan', 'starpilotLongitudinalPlan', 'carControl')
+  vars(drive)['sm'] = _Sources(**{name: getattr(messaging.new_message(name), name) for name in names})
+  drive.params = Mock(spec=Params, get=lambda _key: None)
+  drive.switchback_capable, drive.switchback_setting_ns, drive.switchback_cooldown_ns = False, 10_000_000_000, 0
+  drive.switchback_cooldown = SwitchbackCooldown()
+  drive.force_stop_hold_alert = HoldAlertState()
+  drive.aol_car_state_log_ns, drive.conditional_car_state_valid = 9_990_000_000, True
+  drive.mazda_hooks = hooks
+  drive.aol_axis_decision = AxisDecision()
+  drive.aol_last_intent = NS(lateralArmed=False, allowedLatch=False, pauseLateral=False)
+  return drive
+
+
+def test_selfdrived_shows_the_cue_through_its_alert_manager_and_keeps_safety_alerts_first():
+  from openpilot.selfdrive.selfdrived.events import ET, AudibleAlert, Priority
+  from openpilot.starpilot.aol.runtime import AxisDecision
+  drive = _selfdrived(MazdaSelfdrive(ti_re(), FakeParams()))
+  now = [10_000_000_000]
+
+  def step(armed, active, *, events=(), types=()):
+    now[0] += 10_000_000
+    drive.sm.frame += 1
+    drive.aol_last_intent = NS(lateralArmed=armed, allowedLatch=armed, pauseLateral=False)
+    drive.aol_axis_decision = AxisDecision(desired_lateral=armed, lateral_active=active, native_acknowledged=True)
+    drive.events = events_of(events)
+    drive.state_machine.current_alert_types = [ET.PERMANENT, *types]
+    with patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', return_value=now[0]):
+      drive.update_alerts(car_state())
+    return drive.AM.current_alert
+  step(False, False)
+  step(True, False)
+  alert = step(True, True)
+  assert (alert.alert_text_1, alert.priority, alert.audible_alert) == ('Steering Assist On', Priority.LOW, AudibleAlert.prompt)
+  assert alert.alert_type == 'mazdaAolOn/notification'
+  # a genuine fault while the cue shows: the takeover alert is selected and the cue is retired for good
+  alert = step(True, False, events=[EventName.controlsMismatch], types=[ET.IMMEDIATE_DISABLE])
+  assert alert.priority > Priority.LOW and alert.alert_text_1 != 'Steering Assist On'
+  seen = {step(True, False).alert_text_1 for _ in range(500)}  # the takeover alert's own 4 s, then nothing
+  assert 'Steering Assist On' not in seen and drive.AM.current_alert.alert_text_1 == ''
+  # same TI_RE car, param-0 hooks absent: selfdrived for every other car adds nothing
+  other = _selfdrived(None)
+  other.aol_last_intent = NS(lateralArmed=True, allowedLatch=True, pauseLateral=False)
+  other.aol_axis_decision = AxisDecision(desired_lateral=True, lateral_active=True, native_acknowledged=True)
+  with patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', return_value=now[0]):
+    other.update_alerts(car_state())
+  assert other.AM.current_alert.alert_text_1 == ''
