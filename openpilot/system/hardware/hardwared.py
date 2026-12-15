@@ -150,6 +150,59 @@ def read_aggressive_cooling(params) -> bool:
   except (UnknownKeyName, OSError, ValueError):
     return False
 
+# CPU clock diagnostics, read only (never written here). Going onroad, HARDWARE.set_power_save(False) sets the
+# performance governor and caps both clusters at 1689600 kHz. On routes 41 and 49 every big-core process ran about
+# 1.65x slower (2803/1690) and all System Lagging onsets were there; these events show what the clusters, the big cores
+# and the memory/GPU buses (devfreq) actually were, at each power-save change and once a minute onroad.
+CPU_SYSFS = "/sys/devices/system/cpu"
+DEVFREQ_SYSFS = "/sys/class/devfreq"
+DEVFREQ_MAX_DEVICES = 24
+
+
+def _read_sysfs(path: str) -> str | None:
+  try:
+    with open(path) as f:
+      return f.read().strip()
+  except (OSError, UnicodeDecodeError):
+    return None
+
+
+def _sysfs_int(path: str) -> int | None:
+  value = _read_sysfs(path)
+  try:
+    return int(value) if value is not None else None
+  except ValueError:
+    return None
+
+
+def cpu_freq_state(cpu_root: str = CPU_SYSFS, devfreq_root: str = DEVFREQ_SYSFS) -> dict:
+  """Governor, max and current frequency (kHz) of cpufreq policy0 and policy4, cpu4-7 online, and each devfreq device's
+  governor and current/max frequency. A file that is missing or unreadable reads as None."""
+  state: dict = {}
+  for policy in (0, 4):
+    base = os.path.join(cpu_root, "cpufreq", f"policy{policy}")
+    state[f"policy{policy}_governor"] = _read_sysfs(os.path.join(base, "scaling_governor"))
+    state[f"policy{policy}_max_freq"] = _sysfs_int(os.path.join(base, "scaling_max_freq"))
+    state[f"policy{policy}_cur_freq"] = _sysfs_int(os.path.join(base, "scaling_cur_freq"))
+  for cpu in range(4, 8):
+    state[f"cpu{cpu}_online"] = _sysfs_int(os.path.join(cpu_root, f"cpu{cpu}", "online"))
+  try:
+    devices = sorted(os.listdir(devfreq_root))[:DEVFREQ_MAX_DEVICES]
+  except OSError:
+    devices = []
+  state["devfreq"] = {name: {"governor": _read_sysfs(os.path.join(devfreq_root, name, "governor")),
+                             "cur_freq": _sysfs_int(os.path.join(devfreq_root, name, "cur_freq")),
+                             "max_freq": _sysfs_int(os.path.join(devfreq_root, name, "max_freq"))} for name in devices}
+  return state
+
+
+def log_cpu_freq_state(reason: str, **extra) -> None:
+  """cloudlog event "cpu_freq_state"; a diagnostic, so it never raises into hardwared's loop."""
+  try:
+    cloudlog.event("cpu_freq_state", reason=reason, **extra, **cpu_freq_state())
+  except Exception:
+    pass
+
 def touch_thread(end_event):
   count = 0
 
@@ -472,6 +525,7 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     should_pwrsave = not (onroad_conditions["ignition"] or should_start) and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
+      log_cpu_freq_state("power_save", power_save=should_pwrsave)
     pwrsave = should_pwrsave
 
     if onroad_conditions["ignition"]:
@@ -566,6 +620,8 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     if (count % int(60. / DT_HW)) == 0:
       params.put("UptimeOffroad", uptime_offroad, block=True)
       params.put("UptimeOnroad", uptime_onroad, block=True)
+      if started_ts is not None:
+        log_cpu_freq_state("onroad")
 
     count += 1
     should_start_prev = should_start

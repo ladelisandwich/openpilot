@@ -97,6 +97,7 @@ GROUPS: dict[str, Group] = {
                      'openpilot/selfdrive/ui/tests/test_prime_state.py')),
   'tethering': Group(('openpilot/system/ui/lib/tests/test_tethering_auto.py',
                       'openpilot/system/ui/lib/tests/test_tethering_nat.py')),
+  'hardwared': Group(('openpilot/system/hardware/tests',), note="hardwared's helpers, the cpu_freq_state diagnostics"),
   'athena': Group(('openpilot/system/athena/tests', 'openpilot/system/loggerd/tests/test_uploader.py'),
                   note="athenad's reconnect backoff, log forwarding and upload worker; the uploader's refusal backoff; ~20 s"),
   'tools-mazda': Group((f'{HERE}/tests',)),
@@ -195,6 +196,8 @@ RULES: tuple[Rule, ...] = (
        ('tethering', 'ui-mazda')),
   # athenad and the uploader: CPU and data while the backend refuses this device (Dom files)
   Rule(('openpilot/system/athena/**', 'openpilot/common/api.py', 'openpilot/system/loggerd/uploader.py'), ('athena',)),
+  # hardwared: the cpu_freq_state diagnostics (Dom file)
+  Rule(('openpilot/system/hardware/hardwared.py',), ('hardwared',)),
   # the fork's tools and docs
   Rule((f'{HERE}/**',), ('tools-mazda',)),
   Rule(('openpilot/tools/mazda_sim/**',), ('mazda-sim',)),
