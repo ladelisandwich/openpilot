@@ -174,8 +174,9 @@ every park (45: 151 s, 4f: 53 s; bugs-logs finding 5). That teaches the driver t
   line); controlsMismatch and every other event stay.
 - 0.2 s, not 2 s: the alert's 1 s creation delay ran out 0.47-1.5 s after ignitionCan fell (41--16 06:43:27.0, 45--16
   06:41:41.3, 4f--14 20:15:04.4), so with 2 s it would still flash for 0.5-1.5 s at every park. Replayed on those three
-  parks (`logs/tools/build-arming/tail_replay.py`): shown 151/73/53 s without the filter, never with it; the 45--16 mid-drive
-  alert is unchanged.
+  parks (`logs/tools/build-arming/tail_replay.py`): without the filter the alert starts at exactly the logged times and
+  stays to the end of each replayed window (151 s on 45, 53 s on 4f; the 41 window ended after 73 s), with it never; the
+  45--16 mid-drive alert at 06:41:21.3 is unchanged.
 - **First drive:** switch the car off in P: the screen stays on for a minute or two without "CAN Bus Disconnected".
 
 
