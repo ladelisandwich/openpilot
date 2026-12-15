@@ -6,6 +6,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.carlog import carlog
 from opendbc.car.mazda import mazdacan
+from opendbc.car.mazda.buttons import CruiseButtonSync
 from opendbc.car.mazda.hybrid import HYBRID_MASTER_PARAM, HybridArbiter, HybridRadarManager, MrccResync, MrccSwitch, \
                                      RadarMaster, hybrid_master_status
 from opendbc.car.mazda.longitudinal import CAM_BUS, LONG_COMMAND_STEP, NEAR_STOP_ENTRY_SPEED, RADAR_BUS, \
@@ -97,9 +98,12 @@ class CarController(CarControllerBase):
     self.handover_filter = FirstOrderFilter(0.0, HYBRID_HANDOVER_RC, DT_CTRL)
     self.handover_frames = 0
     # The fork's Torque Interceptor with radar emulation (safety param 265), with or without always-on-lateral: what the
-    # emulated radar tells the car's own cruise while openpilot is engaged but does not command it (pcm_cruise.py). Read
+    # emulated radar tells the car's own cruise while openpilot does not command it, and the drop of that cruise when
+    # openpilot lets go (pcm_cruise.py), with CANCEL presses in step with the car's own button frames (buttons.py). Read
     # at construction, where the alternative experience is still 0 (ti_re_qualified admits 0 and 32).
-    self.pcm_cruise = PcmCruise() if ti_re_qualified(CP) else None
+    ti_re = ti_re_qualified(CP)
+    self.pcm_cruise = PcmCruise() if ti_re else None
+    self.cruise_buttons = CruiseButtonSync() if ti_re else None
 
   def _reset_emulation_state(self):
     self.standstill_hold_frames = 0
@@ -308,13 +312,22 @@ class CarController(CarControllerBase):
         if self.radar_suppress_failed is None:
           self.radar_suppress_failed = self.params.get_bool("EcuDisableFailed")
         radar_emulation = bool(self.CP.flags & MazdaSafetyFlags.RADAR_EMULATION) and not self.radar_suppress_failed
-      # TI_RE: which frames the emulated radar sends (pcm_cruise.py), followed on every cycle whoever is the ACC master
+      # TI_RE: which frames the emulated radar sends (pcm_cruise.py) and the CANCEL presses (buttons.py), followed on
+      # every cycle whoever is the ACC master
       pcm_frames = None
+      sync_cancel = False
       if self.pcm_cruise is not None:
         pcm_frames = self.pcm_cruise.update(master=radar_emulation, cruise_engaged=CS.out.cruiseState.enabled,
                                             brake=CS.out.brakePressed, gas=CS.out.gasPressed, standstill=CS.out.standstill,
                                             can_valid=CS.out.canValid, enabled=CC.enabled,
-                                            long_active=CC.longActive and not self.mrcc_switch.drop_cruise, now_ns=now_nanos)
+                                            long_active=CC.longActive and not self.mrcc_switch.drop_cruise,
+                                            mrcc_switching=self.mrcc_switch.dropping or self.mrcc_switch.handing_back,
+                                            now_ns=now_nanos, v_ego=CS.out.vEgo)
+        resume_press = radar_emulation and CS.out.standstill and CC.cruiseControl.resume and not hazards and self.frame % 5 == 0
+        want_cancel = (self.mrcc_switch.press_cancel or self.pcm_cruise.want_cancel) if radar_emulation else self.cancel_stuck_mrcc
+        sync_cancel = self.cruise_buttons.update(CS, now_nanos, want_cancel and not resume_press)
+        if sync_cancel and radar_emulation and self.pcm_cruise.want_cancel:
+          self.pcm_cruise.note_cancel_sent()
       virtual_resume_sent = False
 
       if radar_emulation:
@@ -325,8 +338,18 @@ class CarController(CarControllerBase):
         if CS.out.standstill and CC.cruiseControl.resume and not hazards and self.frame % 5 == 0:
           can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.RESUME))
           virtual_resume_sent = True
-        elif self.mrcc_switch.press_cancel and self.frame % 10 == 0:
+        elif sync_cancel:
+          # TI_RE: MrccSwitch's drop, or openpilot letting go of the car's cruise (pcm_cruise.py), in step with the car's
+          # own button frames (buttons.py)
+          can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.CANCEL))
+        elif self.mrcc_switch.press_cancel and self.cruise_buttons is None and self.frame % 10 == 0:
           # hybrid only: the driver chose MRCC, drop the car's cruise first (see hybrid.MrccSwitch)
+          can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.CANCEL))
+      elif self.cruise_buttons is not None and self.cancel_stuck_mrcc:
+        # TI_RE: MRCC in standby with the cruise engaged, in step with the car's own button frames (buttons.py). A CANCEL
+        # only because openpilot is disengaged under the stock radar keeps the timing below.
+        self.brake_counter = 0
+        if sync_cancel:
           can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.CANCEL))
       elif CC.cruiseControl.cancel or self.cancel_stuck_mrcc:
         # If brake is pressed, let us wait >70ms before trying to disable crz to avoid

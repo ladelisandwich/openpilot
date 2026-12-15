@@ -1,6 +1,6 @@
-"""The emulated radar while the car's cruise is engaged and openpilot is engaged but not commanding it
-(opendbc/car/mazda/pcm_cruise.py), through the real CarState and CarController, with every frame checked by the panda's
-param-265 safety model (emulation_bus.Panda: libsafety plus panda main.c's heartbeat tick)."""
+"""The emulated radar while the car's cruise is engaged and openpilot is not commanding it, and the drop of that cruise
+when openpilot lets go (opendbc/car/mazda/pcm_cruise.py), through the real CarState and CarController, with every frame
+checked by the panda's param-265 safety model (emulation_bus.Panda: libsafety plus panda main.c's heartbeat tick)."""
 import pytest
 
 from opendbc.car.mazda.interface import CarInterface
@@ -16,9 +16,9 @@ OFF = Control(enabled=False, long_active=False)
 
 def test_the_owner_configuration_is_the_one_that_gets_it():
   for cp in (ti_re_cp(), ti_re_cp(hybrid=True), ti_re_cp(experience=0)):
-    assert ti_re_qualified(cp) and CarInterface(cp).CC.pcm_cruise is not None
+    assert ti_re_qualified(cp) and CarInterface(cp).CC.pcm_cruise is not None and CarInterface(cp).CC.cruise_buttons is not None
   stock = CarInterface.get_non_essential_params(CAR.MAZDA_CX9_2021)   # param 0, stock longitudinal
-  assert CarInterface(stock).CC.pcm_cruise is None
+  assert CarInterface(stock).CC.pcm_cruise is None and CarInterface(stock).CC.cruise_buttons is None
   for param in (0, 257, 9):            # the flags alone, radar emulation without the TI, the TI without radar emulation
     assert CarInterface(ti_re_cp(safety_param=param)).CC.pcm_cruise is None
 
@@ -164,7 +164,7 @@ def test_engaged_frames_are_byte_identical_without_pedals():
 
 def test_with_the_always_on_lateral_panda_policy_too():
   """Alternative experience 32: the panda's longitudinal permission is the AOL policy's, CRZ_CTRL still needs the raw
-  controls_allowed. The same override, nothing refused."""
+  controls_allowed. The same override and drop, nothing refused."""
   car = Car(experience=32)
   car.step(World(cruise=False), OFF, 50)          # MAIN on, then the driver's SET
   car.step(World(), ENGAGED, 60)
@@ -174,6 +174,7 @@ def test_with_the_always_on_lateral_panda_policy_too():
   car.step(World(), OFF, 60)
   car.step(World(cruise=False), OFF, 20)
   assert car.panda.refused == []
+  assert car.cancel_cycles()
 
 
 def test_can_invalid_stops_the_keepalive():
@@ -187,6 +188,103 @@ def test_can_invalid_stops_the_keepalive():
   car.step(World(can_valid=False), PAUSED, CAN_LAG_NS // (10 * MS) + 1)
   car.step(World(), PAUSED, 10)                   # long enough that it might have: only a new rising edge restores it
   assert all(i.standby for i in car.infos(car.n - 10))
+
+
+# --- R10: openpilot lets go of the car's cruise while moving -------------------------------------------------------------
+
+def disengage(car: Car, after: int = 30, **world) -> int:
+  car.step(World(**world), ENGAGED, after)
+  start = car.n
+  car.step(World(**world), OFF)
+  return start
+
+
+@pytest.mark.parametrize("btns_phase_ms", (0, 3, 7, 50, 96))
+def test_drop_keepalive_then_one_cancel_on_the_car_frame_until_the_cruise_is_off(btns_phase_ms):
+  car = Car(btns_phase_ms=btns_phase_ms)
+  start = disengage(car)
+  car.step(World(), OFF, 30)                       # 0.2 s, and at most one car frame period more
+  assert all(keepalive(i, c, gas=False) for i, c in car.pairs(start))
+  presses = car.cancel_cycles(start)
+  assert len(presses) == 1
+  p = presses[0]
+  t_press = car.out[p]["t_ms"]
+  assert t_press - car.out[start]["t_ms"] >= 200
+  # in the cycle that received a car frame, with the counter after it
+  assert car.out[p]["btns"], "not in a cycle with a car frame"
+  frame_t, frame_ctr = car.out[p]["btns"][-1]
+  assert 0 <= t_press - frame_t // MS <= 10
+  assert ((car.out[p]["cancel"][3] >> 2) & 0xF) == (frame_ctr + 1) % 16
+  # the car drops its cruise 130 ms later: standby frames, no more presses
+  car.step(World(), OFF, p + 13 - car.n)
+  off = car.n
+  car.step(World(cruise=False), OFF, 50)
+  assert len(car.cancel_cycles(start)) == 1
+  assert all(i.standby for i in car.infos(car.seen(off, "cruise", False)))
+  assert car.panda.refused == []
+
+
+def test_presses_are_300_ms_apart_and_end_at_1_5_s_with_the_keepalive_at_1_8_s():
+  car = Car(btns_phase_ms=40)
+  start = disengage(car)
+  car.step(World(), OFF, 400)                      # the car never drops it
+  t0 = car.out[start]["t_ms"]
+  times = [car.out[i]["t_ms"] - t0 for i in car.cancel_cycles(start)]
+  assert len(times) == 5 and 200 <= times[0] < 300
+  assert all(b - a >= 300 for a, b in zip(times, times[1:], strict=False)) and times[-1] < 1500
+  active = [car.out[i]["t_ms"] - t0 for i in range(start, car.n) if car.out[i]["info"] is not None and car.out[i]["info"].acc_active]
+  assert active and max(active) < 1800 and min(active) == 0
+  assert all(i.standby for i in car.infos(start + 181))
+  assert car.panda.refused == []
+
+
+@pytest.mark.parametrize("tick_phase_ms", (5, 250, 500, 990))
+def test_the_keepalive_ends_before_the_panda_heartbeat_timeout(tick_phase_ms):
+  """pandad's heartbeat says "not engaged" two cycles before the car controller sees openpilot disengaged; at the third
+  1 Hz tick the panda drops controls_allowed. No CRZ_ACTIVE frame is ever refused, whatever the tick phase."""
+  car = Car(tick_phase_ms=tick_phase_ms, btns_phase_ms=60)
+  car.step(World(), ENGAGED, 300)
+  car.step(World(), Control(heartbeat=False), 2)
+  car.step(World(), OFF, 500)
+  assert not car.panda.controls_allowed
+  assert car.panda.refused == []
+
+
+def test_no_cancel_at_a_standstill_or_with_the_brake():
+  car = Car()
+  disengage(car, v=0.0)
+  car.step(World(v=0.0), OFF, 200)
+  assert not car.cancel_cycles() and all(i.standby for i in car.infos(31))
+  car = Car()
+  start = disengage(car)
+  car.step(World(brake=True), OFF, 3)
+  car.step(World(), OFF, 25)                       # still engaged after the brake (it never is): not within 300 ms
+  assert not [i for i in car.cancel_cycles(start) if car.out[i]["t_ms"] - car.out[start + 3]["t_ms"] < 300]
+  assert car.panda.refused == []
+
+
+def test_no_cancel_once_pedals_shows_the_cruise_off():
+  car = Car()
+  start = disengage(car)
+  car.step(World(), OFF, 5)
+  car.step(World(cruise=False), OFF, 100)          # the car dropped it on its own
+  assert not car.cancel_cycles(start)
+
+
+def test_a_fresh_driver_set_after_a_drop_is_not_cancelled():
+  car = Car()
+  disengage(car)
+  car.step(World(cruise=False), OFF, 50)
+  set_ = car.n
+  car.step(World(), OFF, 300)                      # the driver's SET, openpilot does not engage
+  assert not car.cancel_cycles(set_) and all(i.standby for i in car.infos(set_))
+
+
+def test_no_press_on_top_of_the_drivers_button():
+  car = Car()
+  start = disengage(car)
+  car.step(World(button="CAN_OFF"), OFF, 40)       # the driver holds CANCEL (the car would drop it at once)
+  assert not car.cancel_cycles(start)
 
 
 class TestPandaControls:
@@ -216,7 +314,7 @@ class TestPandaControls:
 class TestPcmCruise:
   def frames(self, pcm, now_ms, **kw):
     args = {"master": True, "cruise_engaged": True, "brake": False, "gas": False, "standstill": False, "can_valid": True,
-            "enabled": True, "long_active": True}
+            "enabled": True, "long_active": True, "mrcc_switching": False, "v_ego": 15.0}
     args.update(kw)
     return pcm.update(now_ns=now_ms * MS, **args)
 
@@ -230,6 +328,19 @@ class TestPcmCruise:
     assert self.frames(pcm, 50) == EmulationFrames.COMMAND                       # a new rising edge
     assert self.frames(pcm, 60, brake=True) == EmulationFrames.STANDBY
     assert self.frames(pcm, 70, long_active=False) == EmulationFrames.STANDBY   # the panda dropped controls_allowed
-    assert self.frames(pcm, 80, cruise_engaged=False) == EmulationFrames.STANDBY
-    assert self.frames(pcm, 90) == EmulationFrames.COMMAND
-    assert self.frames(pcm, 100, enabled=False, long_active=False) == EmulationFrames.STANDBY  # disengaged: as before
+
+  def test_drop_timeline(self):
+    pcm = PcmCruise()
+    self.frames(pcm, 0)
+    seen = {t: (self.frames(pcm, t, enabled=False, long_active=False), pcm.want_cancel) for t in range(10, 2100, 10)}
+    assert seen[10] == (EmulationFrames.KEEPALIVE, False) and seen[200] == (EmulationFrames.KEEPALIVE, False)
+    assert seen[210] == (EmulationFrames.KEEPALIVE, True) and seen[1500] == (EmulationFrames.KEEPALIVE, True)
+    assert seen[1510] == (EmulationFrames.KEEPALIVE, False) and pcm.drop_failed
+    assert seen[1800] == (EmulationFrames.KEEPALIVE, False) and seen[1810] == (EmulationFrames.STANDBY, False)
+
+  def test_no_cancel_of_its_own_while_mrcc_switch_drops_the_cruise(self):
+    pcm = PcmCruise()
+    self.frames(pcm, 0)
+    for t in range(10, 1000, 10):
+      assert self.frames(pcm, t, enabled=False, long_active=False, mrcc_switching=True) == EmulationFrames.KEEPALIVE
+      assert not pcm.want_cancel

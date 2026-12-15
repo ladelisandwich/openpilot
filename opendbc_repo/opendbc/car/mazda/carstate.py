@@ -8,6 +8,8 @@ from opendbc.car.mazda.stock_aol import qualified
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
 
+CRZ_BUTTONS = ("CAN_OFF", "RES", "SET_P", "SET_M", "DISTANCE_LESS", "DISTANCE_MORE", "MODE_X", "MODE_Y", "TJA_BUTTON")
+
 
 class DashboardCameraParser(CANParser):
   def __init__(self, dbc_name):
@@ -33,6 +35,14 @@ class CarState(CarStateBase):
     self.shifter_values = can_define.dv["GEAR"]["GEAR"]
 
     self.crz_btns_counter = 0
+    # openpilot's CANCEL presses go out on the car's own CRZ_BTNS stream (buttons.py): whether a car frame arrived in this
+    # CAN batch (openpilot's own frames come back with src 128 and are not parsed), its CAN time, whether it carries a
+    # button, and how old it and the latest PEDALS are against the newest of the batch.
+    self.crz_btns_fresh = False
+    self.crz_btns_ns = 0
+    self.crz_btns_pressed = False
+    self.crz_btns_age_ns = 0
+    self.pedals_age_ns = 0
     self.acc_active_last = False
     self.lkas_allowed_speed = False
     self.cam_lkas = 0
@@ -222,6 +232,13 @@ class CarState(CarStateBase):
     self.acc_active_last = ret.cruiseState.enabled
 
     self.crz_btns_counter = cp.vl["CRZ_BTNS"]["CTR"]
+    self.crz_btns_fresh = len(cp.vl_all["CRZ_BTNS"]["CTR"]) > 0
+    self.crz_btns_ns = cp.ts_nanos["CRZ_BTNS"]["CTR"]
+    self.crz_btns_pressed = any(cp.vl["CRZ_BTNS"][b] for b in CRZ_BUTTONS)
+    pedals_ns = cp.ts_nanos["PEDALS"]["ACC_ACTIVE"]
+    newest_ns = max(self.crz_btns_ns, pedals_ns, cp.ts_nanos["ENGINE_DATA"]["SPEED"])
+    self.crz_btns_age_ns = newest_ns - self.crz_btns_ns
+    self.pedals_age_ns = newest_ns - pedals_ns
 
     # camera signals
     # The camera's lane-keep state. With the Torque Interceptor the stock lane keep plays no part in steering,

@@ -1,5 +1,5 @@
 """A Mazda GEN1 with the Torque Interceptor and radar emulation (safety param 265) on a simulated bus, for the car
-controller tests of pcm_cruise.py.
+controller tests of pcm_cruise.py and buttons.py.
 
 Every 10 ms control cycle: the car's frames of that cycle go to the panda first (libsafety in the param-265 mode, with
 panda main.c's 1 Hz heartbeat rule applied here), then through the real CarState (CarInterface.update), then carControl
