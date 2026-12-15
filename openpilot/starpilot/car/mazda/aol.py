@@ -89,6 +89,50 @@ def long_withdrawal_unconfirmed(sd, native, requested, now_ns) -> bool:
   return now_ns - first > LONG_WITHDRAWAL_CONFIRM_NS
 
 
+def prior_main_off_intent_current(feedback, sm, cp, cs, axis, now_ns, *, latched, main_arm_ns, producer):
+  """An older idle response cannot reject a newly armed cruise MAIN request (car/gm/aol.py's rule for the TI_RE car).
+
+  For one axis lifetime after a MAIN off->on arm, selfdrived's latest step may still be the one it computed before it
+  read the armed intent: idle, published while MAIN was off, not acknowledging the latch (41--8 06:34:42.667 armed for
+  one card step and was reset at .677). Keep only that just-made arm, and only with a healthy idle native."""
+  from opendbc.car.structs import car
+  from openpilot.cereal import log
+  from openpilot.starpilot.aol.runtime import AXIS_MAX_AGE_NS
+  from openpilot.starpilot.aol.transport_pause import _healthy_transport_native
+
+  if (not ti_re_qualified(cp, marked_only=True) or not latched or not 0 < main_arm_ns <= now_ns or
+      now_ns - main_arm_ns > AXIS_MAX_AGE_NS or
+      feedback.failed or feedback.paused or feedback.pending_event or
+      feedback.retention_started_ns or feedback.source_retention_started_ns or
+      feedback.longitudinal_cancel_ns or feedback.honda_brake_ns or feedback.gm_withdrawal_ns or
+      not feedback.signature or not producer or
+      (str(axis.intentProducerSessionId), int(axis.intentIntegrityEpoch)) != feedback.signature[14:16] or
+      str(axis.intentProducerSessionId) != producer or
+      not cs.canValid or cs.canTimeout or not cs.cruiseState.available or cs.accFaulted or cs.doorOpen or
+      cs.steerFaultTemporary or cs.steerFaultPermanent or cs.gearShifter != car.CarState.GearShifter.drive or
+      any(event.type == car.CarState.ButtonEvent.Type.cancel for event in cs.buttonEvents) or
+      str(axis.faultReason) != 'none' or
+      axis.desiredLateral or axis.desiredLongitudinal or axis.lateralActive or axis.longitudinalActive or
+      not 0 < axis.sourceCarStateMonoTime <= axis.observedMonoTime or axis.sourceCarStateMonoTime >= main_arm_ns or
+      now_ns - axis.sourceCarStateMonoTime > AXIS_MAX_AGE_NS or
+      not sm.seen['onroadEvents'] or not sm.valid['onroadEvents'] or not sm.alive['onroadEvents'] or
+      not 0 < sm.logMonoTime['onroadEvents'] <= now_ns or
+      now_ns - sm.logMonoTime['onroadEvents'] > 1_500_000_000):
+    return False
+  for event in sm['onroadEvents']:
+    if event.immediateDisable or event.softDisable:
+      return False
+    if event.userDisable and not (
+        event.name == log.OnroadEvent.EventName.pedalPressed and cs.brakePressed or
+        event.name == log.OnroadEvent.EventName.pcmDisable and not cs.cruiseState.enabled or
+        event.name == log.OnroadEvent.EventName.wrongCarMode and sm.logMonoTime['onroadEvents'] < main_arm_ns):
+      return False
+  native = _healthy_transport_native(sm, cp, cs, str(axis.sessionId), now_ns)
+  return bool(native is not None and native.pandaInventory and
+              not native.requestedLateral and not native.requestedLongitudinal and
+              not native.lateralAllowed and not native.longitudinalAllowed)
+
+
 def physical_cancel_lateral_allowed(cp, cs, intent, native, *, settings, previous,
                                     source_ns, now_ns, axis_session_id) -> bool:
   """Let the mapped intent owner apply Cancel while retaining a granted LAT axis."""
