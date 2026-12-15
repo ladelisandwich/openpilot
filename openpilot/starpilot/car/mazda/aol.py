@@ -1,5 +1,5 @@
 from opendbc.car import structs
-from opendbc.car.mazda.stock_aol import TI_RE_SAFETY_PARAM, qualified, temporary_restriction
+from opendbc.car.mazda.stock_aol import TI_RE_SAFETY_PARAM, qualified, temporary_restriction, ti_re_qualified
 from openpilot.starpilot.aol.policy import AolVehiclePolicy
 from openpilot.starpilot.car.mazda.stock_intent import MazdaStockCardIntent
 
@@ -34,6 +34,30 @@ def retain_on_native_denial(cp, native, state):
 
 def create_intent(cp, settings):
   return MazdaStockCardIntent(cp, settings)
+
+
+def long_withdrawal_owner(cp) -> bool:
+  """The Torque Interceptor + radar emulation profile (safety param 265) with openpilot longitudinal.
+
+  Its panda withdraws LONG on the PEDALS frame that carries the brake, the CANCEL's cruise drop or the PCM's own cruise
+  drop, and pandad publishes that permission before carState has parsed the same frame (pandad.cc publishes
+  pandaStates and the AOL wire from its own 10 Hz cycle), so card and selfdrived can see an ordinary physical
+  withdrawal first as a native LONG denial: 46--2 12:22:09.944, 42--12 12:13:55.550, 45--5/6/14."""
+  return bool(cp.brand == 'mazda' and ti_re_qualified(cp, marked_only=True) and cp.openpilotLongitudinalControl)
+
+
+def long_withdrawal_context(cp, cs) -> bool:
+  """card may read a LONG-only native denial as the driver's withdrawal only with MAIN on, in D, doors and belt
+  closed. Outside it (MAIN off, R/N/P, a door, the belt) the ordinary rules decide, so those still reset."""
+  return bool(long_withdrawal_owner(cp) and cs.cruiseState.available and
+              cs.gearShifter == structs.CarState.GearShifter.drive and not cs.doorOpen and not cs.seatbeltUnlatched)
+
+
+def long_withdrawal_shown(cp, cs, axis) -> bool:
+  """carState shows the withdrawal (brake, cruise off, a CANCEL press) or selfdrived has already dropped LONG."""
+  from openpilot.starpilot.nostalgia import physical_cancel
+  return bool(cs.brakePressed or not cs.cruiseState.enabled or physical_cancel(cs, cp) or
+              not axis.desiredLongitudinal and not axis.longitudinalActive)
 
 
 def physical_cancel_lateral_allowed(cp, cs, intent, native, *, settings, previous,
