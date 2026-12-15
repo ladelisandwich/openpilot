@@ -2034,39 +2034,51 @@ class SelfdriveD:
     from openpilot.starpilot.car.toyota.aol import qualified as toyota_aol_qualified
     toyota_longitudinal = bool(self.CP.brand == 'toyota' and self.CP.openpilotLongitudinalControl and
                               toyota_aol_qualified(self.CP, marked_only=True))
+    # Mazda TI + radar emulation: its panda drops LONG on the PEDALS frame (brake, CANCEL, the PCM's own cruise drop)
+    # before carState shows it. The TI reads steeringPressed at 6 counts and resting hands give 3-4.
+    # (Checked only while engaged: this runs on every lateral-only frame, where nothing below can apply.)
+    from openpilot.starpilot.car.mazda.aol import long_withdrawal_excused, long_withdrawal_owner
+    mazda = bool(self.enabled and long_withdrawal_owner(self.CP))
     steering_override_allowed = (ordinary_ford or toyota_longitudinal or self.CP.brand == 'hyundai' or
                                  volkswagen_long_qualified(self.CP, marked_only=True) or
-                                 self.CP.openpilotLongitudinalControl and volkswagen_pq_qualified(self.CP, marked_only=True))
+                                 self.CP.openpilotLongitudinalControl and volkswagen_pq_qualified(self.CP, marked_only=True) or mazda)
     # Paused Ford steering has no LAT grant to retain. The same ordinary
     # mismatch owner can observe denied LONG with both outputs inactive.
     ford_long_only = bool(ordinary_ford and not previous.lateral_active and
       not requested.desired_lateral and intent is not None and intent.pauseLateral and
       native is not None and not native.requestedLateral and not native.lateralAllowed)
+    # Longitudinal-only Mazda engagement (lateral paused, or the TI faulted): no LAT grant to keep either.
+    mazda_long_only = bool(mazda and not previous.lateral_active and previous.longitudinal_active and
+      requested.desired_longitudinal and native is not None and not native.lateralAllowed)
+    long_only = ford_long_only or mazda_long_only
     proof = getattr(self, 'aol_published_input_proof', None)
     prior = getattr(self, 'aol_published_input_native', None)
     anchor = getattr(self, 'aol_ordinary_source_anchor', None)
     companion = getattr(self, 'aol_intent_companion', None)
     if (not self.enabled or not self.active or not self.CP.openpilotLongitudinalControl or
-        not (previous.lateral_active or ford_long_only) or not previous.longitudinal_active or
-        not (requested.desired_lateral or ford_long_only) or not requested.desired_longitudinal or not source_current or
+        not (previous.lateral_active or long_only) or not previous.longitudinal_active or
+        not (requested.desired_lateral or long_only) or not requested.desired_longitudinal or not source_current or
         not self.conditional_car_state_valid or not 0 < self.aol_car_state_log_ns <= now_ns or
         now_ns - self.aol_car_state_log_ns > INTENT_MAX_AGE_NS or
         native is None or prior is None or proof is None or anchor is None or
         anchor[3] != cp_identity(self.CP) or proof[0] != self.aol_session_id or
-        not (proof[8] or ford_long_only) or not proof[9] or not 0 < proof[2] <= now_ns or
+        not (proof[8] or long_only) or not proof[9] or not 0 < proof[2] <= now_ns or
         now_ns > proof[3] and not (ordinary_ford and proof[1] < self.aol_car_state_log_ns and
           intent is not None and intent.allowedLatch and intent.lateralArmed and not intent.pauseLateral) or
         intent is None or companion is None or proof[4] != intent.producerSessionId or
-        proof[5] != companion.integrity_epoch or not ((intent.allowedLatch and intent.lateralArmed) or ordinary_ford) or
-        not ford_long_only and (not native.requestedLateral or not native.lateralAllowed) or
+        proof[5] != companion.integrity_epoch or not ((intent.allowedLatch and intent.lateralArmed) or ordinary_ford or mazda) or
+        not long_only and (not native.requestedLateral or not native.lateralAllowed) or
         not native.requestedLongitudinal or native.longitudinalAllowed or not native.pandaInventory or
         CS.brakePressed or CS.regenBraking or CS.gasPressed or CS.steeringPressed and not steering_override_allowed or
         any(self.events.contains(kind) for kind in (ET.IMMEDIATE_DISABLE, ET.SOFT_DISABLE, ET.USER_DISABLE,
                                                   ET.OVERRIDE_LONGITUDINAL)) or
         not steering_override_allowed and self.events.contains(ET.OVERRIDE_LATERAL)):
       return False
-    from openpilot.starpilot.aol.transport_pause import _healthy_transport_native
-    health = (_healthy_transport_native(self.sm, self.CP, CS, self.aol_session_id, now_ns,
+    from openpilot.starpilot.aol.transport_pause import _configured_transport_native, _healthy_transport_native
+    # Mazda long-only: the TI's own steerFaultTemporary (42--12) is not a transport fault; the panda health still is.
+    health = (_configured_transport_native(self.sm, self.CP, self.aol_session_id, now_ns, native,
+      require_longitudinal=False, allow_restricted_lateral=True) if mazda_long_only else
+      _healthy_transport_native(self.sm, self.CP, CS, self.aol_session_id, now_ns,
       require_longitudinal=False) if ford_long_only else
       independent_lateral_health(self.sm, self.CP, CS, self.aol_session_id, now_ns))
     def identity(state):
@@ -2094,7 +2106,12 @@ class SelfdriveD:
     # Ioniq6 also checks the physical brake before its separately published host sample.
     # Retain only its already granted LAT; all proof, health and LONG withdrawal gates remain.
     # The exact vehicle policies and all proof/health checks above remain required.
-    return bool(ordinary_ford or gm_native_accepts_cp(self.CP, native.safetyModel, native.safetyParam) or
+    # Mazda TI_RE: the PCM can drop ACC_ACTIVE between pandad's health and permission reads (46--2: controls_allowed
+    # still true in both), so no controls_allowed agreement; instead carState must confirm within 200 ms. It is
+    # checked first: the other brands' predicates below are all False for it, and the Hyundai one's first call imports
+    # a module (a stall on the first withdrawal of the drive).
+    return bool(mazda and long_withdrawal_excused(self, native, now_ns) or
+                ordinary_ford or gm_native_accepts_cp(self.CP, native.safetyModel, native.safetyParam) or
                 early_native_long_withdrawal_supported(self.CP) or
                 toyota_longitudinal or
                 not native.pandaInventory[owners[0]].controlsAllowed and
@@ -2231,6 +2248,11 @@ class SelfdriveD:
       ordinary_long_withdrawal = bool(native is not None and not native.longitudinalAllowed and
         self.ordinary_native_long_withdrawal(
           CS, native, previous, requested, intent, source_current=source_current, now_ns=now_ns))
+      # A Mazda TI_RE withdrawal excused above and still unconfirmed by carState after 200 ms is lost permission.
+      mazda_unconfirmed = False
+      if getattr(self, '_mazda_long_withdrawal_first_ns', 0):  # set only by that excuse
+        from openpilot.starpilot.car.mazda.aol import long_withdrawal_unconfirmed
+        mazda_unconfirmed = long_withdrawal_unconfirmed(self, native, requested, now_ns)
       from openpilot.starpilot.car.hyundai.aol import expected_stopped_lateral_denial
       stopped_lateral_withdrawal = bool(source_current and requested.desired_lateral and
         expected_stopped_lateral_denial(self.CP, CS, native, sm=self.sm,
@@ -2241,7 +2263,7 @@ class SelfdriveD:
         not CS.steeringPressed and not self.events.contains(ET.OVERRIDE_LATERAL) or
         previous.longitudinal_active and requested.desired_longitudinal and native.requestedLongitudinal and
         not native.longitudinalAllowed and not ordinary_long_withdrawal and
-        not self.events.contains(ET.OVERRIDE_LONGITUDINAL)))
+        not self.events.contains(ET.OVERRIDE_LONGITUDINAL) or mazda_unconfirmed))
       if not hasattr(self, 'aol_transport_pause'):
         self.aol_transport_pause = TransportPause(self.CP, self.aol_session_id)
       pause, upgraded = self.aol_transport_pause.observe(

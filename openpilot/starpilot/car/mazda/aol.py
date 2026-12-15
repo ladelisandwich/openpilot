@@ -60,6 +60,35 @@ def long_withdrawal_shown(cp, cs, axis) -> bool:
               not axis.desiredLongitudinal and not axis.longitudinalActive)
 
 
+# selfdrived classifies a native LONG denial that carState has not confirmed yet as the driver's ordinary withdrawal
+# for at most this long. carState confirmed every logged brake, CANCEL and PCM drop within 16 ms (pedalPressed,
+# buttonCancel, pcmDisable: a normal disengage); later than this it is a genuine disagreement again (critical).
+LONG_WITHDRAWAL_CONFIRM_NS = 200_000_000
+
+
+def long_withdrawal_excused(sd, native, now_ns) -> bool:
+  """selfdrived's ordinary_native_long_withdrawal: start the episode at the first withdrawn wire (or keep the one
+  running) and excuse the withdrawal only inside the bound."""
+  first = getattr(sd, '_mazda_long_withdrawal_first_ns', 0) or int(native.observedMonoTime)
+  sd._mazda_long_withdrawal_first_ns = first
+  return 0 < first <= now_ns and now_ns - first <= LONG_WITHDRAWAL_CONFIRM_NS
+
+
+def long_withdrawal_unconfirmed(sd, native, requested, now_ns) -> bool:
+  """selfdrived, every step: an excused withdrawal that is still unconfirmed after the bound is lost permission
+  (critical, as it was before the excuse). selfdrived drops LONG on the excused step, so its lost_permission check,
+  which needs LONG active on the previous step, cannot see the bound run out; this does. The episode ends with the
+  native gone, LONG allowed or no longer requested, or selfdrived no longer wanting LONG (the confirmed disengage)."""
+  first = getattr(sd, '_mazda_long_withdrawal_first_ns', 0)
+  if not first:
+    return False
+  if (native is None or native.longitudinalAllowed or not native.requestedLongitudinal or
+      not requested.desired_longitudinal):
+    sd._mazda_long_withdrawal_first_ns = 0
+    return False
+  return now_ns - first > LONG_WITHDRAWAL_CONFIRM_NS
+
+
 def physical_cancel_lateral_allowed(cp, cs, intent, native, *, settings, previous,
                                     source_ns, now_ns, axis_session_id) -> bool:
   """Let the mapped intent owner apply Cancel while retaining a granted LAT axis."""
