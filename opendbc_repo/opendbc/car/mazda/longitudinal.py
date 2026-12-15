@@ -264,14 +264,19 @@ def select_profile(long_active: bool, lead_visible: bool, hold_request: bool,
 
 def build_crz_ctrl(long_active: bool, lead_visible: bool, hold_request: bool, hold_latched: bool,
                    crz_hold_latched: bool = False, crz_hold_passive: bool = False,
-                   crz_resume_active: bool = False, crz_available: bool = False) -> bytes:
+                   crz_resume_active: bool = False, crz_available: bool = False,
+                   gas_override: bool = False) -> bytes:
   # Stock stop-and-go progresses through multiple CRZ_CTRL stop phases. Mirror
   # that sequence so the synthetic path keeps the same latch states as stock.
   lead_visible = lead_visible or hold_request or hold_latched or crz_hold_latched or crz_hold_passive
   raw = CRZ_CTRL_TEMPLATES[select_profile(long_active, lead_visible, hold_request, crz_hold_latched)]
   raw = _patch_signal("CRZ_CTRL", raw, "CRZ_ACTIVE", int(long_active))
   raw = _patch_signal("CRZ_CTRL", raw, "CRZ_AVAILABLE", int(long_active or crz_available))
-  raw = _patch_signal("CRZ_CTRL", raw, "ACC_ACTIVE_2", int(long_active and not crz_hold_passive))
+  # gas_override: the driver's gas is pressed under the active, neutral frames of the Torque Interceptor with radar
+  # emulation (pcm_cruise.py). The stock radar's ACC_ACTIVE_2 with its cruise engaged and the pedal pressed (all rlogs, 20
+  # episodes): 0 in 65% of the frames and in all of them with the pedal at 1200 or more; after the release, 1 in 93% of the
+  # first 50 ms, 98% of the next 50 and all after that.
+  raw = _patch_signal("CRZ_CTRL", raw, "ACC_ACTIVE_2", int(long_active and not crz_hold_passive and not gas_override))
   raw = _patch_signal("CRZ_CTRL", raw, "DISABLE_TIMER_1", 0)
   raw = _patch_signal("CRZ_CTRL", raw, "DISABLE_TIMER_2", 0)
   raw = _patch_signal("CRZ_CTRL", raw, "RADAR_HAS_LEAD", int(lead_visible))
@@ -300,7 +305,8 @@ def create_longitudinal_messages(bus: int, accel: float, counter: int, long_acti
                                  crz_resume_active: bool = False,
                                  crz_info_resume_unlatching: bool = False,
                                  crz_available: bool = False,
-                                 v_ego: float = 0.0) -> list[CanData]:
+                                 v_ego: float = 0.0,
+                                 gas_override: bool = False) -> list[CanData]:
   if crz_ctrl_hold_request is None:
     crz_ctrl_hold_request = hold_request
 
@@ -313,7 +319,8 @@ def create_longitudinal_messages(bus: int, accel: float, counter: int, long_acti
                                           crz_hold_latched=crz_hold_latched,
                                           crz_hold_passive=crz_hold_passive,
                                           crz_resume_active=crz_resume_active,
-                                          crz_available=crz_available), bus),
+                                          crz_available=crz_available,
+                                          gas_override=gas_override), bus),
   ]
 
 

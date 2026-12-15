@@ -13,6 +13,8 @@ from opendbc.car.mazda.longitudinal import CAM_BUS, LONG_COMMAND_STEP, NEAR_STOP
                                            create_longitudinal_messages, create_radar_heartbeat_messages, \
                                            create_radar_tester_present, hold_brake_accel, hold_latched_accel, \
                                            near_stop_brake_accel, update_captured_radar_frames
+from opendbc.car.mazda.pcm_cruise import EmulationFrames, PcmCruise
+from opendbc.car.mazda.stock_aol import ti_re_qualified
 from opendbc.car.mazda.torque_interceptor import TiCeilingGuard, configured as ti_configured
 from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaSafetyFlags
 from openpilot.common.realtime import DT_CTRL
@@ -94,6 +96,10 @@ class CarController(CarControllerBase):
     self.hybrid_master_write_frame = 0
     self.handover_filter = FirstOrderFilter(0.0, HYBRID_HANDOVER_RC, DT_CTRL)
     self.handover_frames = 0
+    # The fork's Torque Interceptor with radar emulation (safety param 265), with or without always-on-lateral: what the
+    # emulated radar tells the car's own cruise while openpilot is engaged but does not command it (pcm_cruise.py). Read
+    # at construction, where the alternative experience is still 0 (ti_re_qualified admits 0 and 32).
+    self.pcm_cruise = PcmCruise() if ti_re_qualified(CP) else None
 
   def _reset_emulation_state(self):
     self.standstill_hold_frames = 0
@@ -302,6 +308,13 @@ class CarController(CarControllerBase):
         if self.radar_suppress_failed is None:
           self.radar_suppress_failed = self.params.get_bool("EcuDisableFailed")
         radar_emulation = bool(self.CP.flags & MazdaSafetyFlags.RADAR_EMULATION) and not self.radar_suppress_failed
+      # TI_RE: which frames the emulated radar sends (pcm_cruise.py), followed on every cycle whoever is the ACC master
+      pcm_frames = None
+      if self.pcm_cruise is not None:
+        pcm_frames = self.pcm_cruise.update(master=radar_emulation, cruise_engaged=CS.out.cruiseState.enabled,
+                                            brake=CS.out.brakePressed, gas=CS.out.gasPressed, standstill=CS.out.standstill,
+                                            can_valid=CS.out.canValid, enabled=CC.enabled,
+                                            long_active=CC.longActive and not self.mrcc_switch.drop_cruise, now_ns=now_nanos)
       virtual_resume_sent = False
 
       if radar_emulation:
@@ -482,6 +495,18 @@ class CarController(CarControllerBase):
         synthetic_radar_lead = long_active and (lead_visible or stop_go_request or standstill_hold_request or hold_latched or
                                                   crz_hold_latched or crz_hold_passive or crz_ctrl_resume_active or
                                                   stop_go_release_requested or release_brake or starting)
+        frames_active = long_active
+        gas_override = False
+        if pcm_frames is not None and pcm_frames != EmulationFrames.COMMAND:
+          # TI_RE, openpilot not commanding (pcm_cruise.py): KEEPALIVE says ACC active and neutral to the car's engaged
+          # cruise, STANDBY is the inactive frame. The stop-and-go state machine above ran as before; neither its command
+          # nor its stop-and-go bits are sent.
+          frames_active = pcm_frames == EmulationFrames.KEEPALIVE
+          accel = 0.0
+          crz_info_hold_request = stop_go_request = hold_latched = crz_hold_latched = crz_hold_passive = False
+          crz_ctrl_resume_active = crz_info_resume_unlatching = False
+          synthetic_radar_lead = frames_active and lead_visible
+          gas_override = frames_active and CS.out.gasPressed
         if (self.frame - self.heartbeat_phase) % RADAR_HEARTBEAT_STEP == 0:
           for bus in (RADAR_BUS, CAM_BUS):
             can_sends.extend(create_radar_heartbeat_messages(bus, self.radar_counter, synthetic_lead=synthetic_radar_lead))
@@ -490,7 +515,7 @@ class CarController(CarControllerBase):
         if (self.frame - self.long_phase) % LONG_COMMAND_STEP == 0:
           for bus in (RADAR_BUS, CAM_BUS):
             can_sends.extend(create_longitudinal_messages(bus, accel, self.long_counter,
-                                                          long_active, lead_visible,
+                                                          frames_active, lead_visible,
                                                           hold_request=crz_info_hold_request,
                                                           crz_ctrl_hold_request=stop_go_request,
                                                           hold_latched=hold_latched,
@@ -499,7 +524,7 @@ class CarController(CarControllerBase):
                                                           crz_resume_active=crz_ctrl_resume_active,
                                                           crz_info_resume_unlatching=crz_info_resume_unlatching,
                                                           crz_available=CS.out.cruiseState.available,
-                                                          v_ego=CS.out.vEgo))
+                                                          v_ego=CS.out.vEgo, gas_override=gas_override))
           self.long_counter = (self.long_counter + 1) % 16
         self.resume_button_prev = effective_resume_requested
 
