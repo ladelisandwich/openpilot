@@ -1,3 +1,5 @@
+import copy
+
 from opendbc.can import CANPacker
 from opendbc.car import Bus, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits
@@ -49,9 +51,14 @@ class CarController(CarControllerBase):
     self.brake_counter = 0
     self.ccp = CarControllerParams(CP)
     self.ti_ceiling_guard = None
+    # Always-on-lateral steering while openpilot is not engaged (CC.latActive without CC.enabled) yields to the driver
+    # sooner with the Torque Interceptor: the same limits with STEER_DRIVER_ALLOWANCE_LAT_ONLY (values.py).
+    self.ccp_lat_only = None
     if ti_configured(CP) and CP.flags & MazdaSafetyFlags.GEN1:
       self.ti_ceiling_guard = TiCeilingGuard(self.ccp.TI_CEILING_DIP, self.ccp.TI_CEILING_HOLD_FRAMES,
                                              self.ccp.TI_CEILING_DIP_FRAMES, self.ccp.TI_CEILING - self.ccp.TI_CEILING_DIP)
+      self.ccp_lat_only = copy.copy(self.ccp)
+      self.ccp_lat_only.STEER_DRIVER_ALLOWANCE = self.ccp.STEER_DRIVER_ALLOWANCE_LAT_ONLY
     # radar emulation state
     self.long_counter = 0
     self.radar_counter = 0
@@ -253,10 +260,14 @@ class CarController(CarControllerBase):
         # The TI's authority ends at TI_CEILING (values.py), where the torque controller's own limit
         # sits; this catches a request from anywhere else. Before the driver limits, on both channels.
         new_torque = max(-self.ccp.TI_CEILING, min(self.ccp.TI_CEILING, new_torque))
+      # Lateral-only (always-on-lateral, openpilot not engaged): the lower driver allowance. Only the driver limit
+      # differs; the ramps after it are the same, so a switch between the two moves the command by at most one
+      # STEER_DELTA_DOWN / STEER_DELTA_UP step per frame.
+      limits = self.ccp_lat_only if self.ccp_lat_only is not None and not CC.enabled else self.ccp
       if _projection is not None:
-        _projection.input(new_torque, self.ccp.STEER_MAX, self.apply_torque_last, CS.out.steeringTorque, self.ccp, limiter='driver')
+        _projection.input(new_torque, self.ccp.STEER_MAX, self.apply_torque_last, CS.out.steeringTorque, limits, limiter='driver')
       apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last,
-                                                      CS.out.steeringTorque, self.ccp)
+                                                      CS.out.steeringTorque, limits)
       if self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
         if CS.ti_lkas_allowed:
           # MoreTore's StarPilot-dev (fe00f46 "fix ti command"): the Torque Interceptor is sent the
@@ -265,7 +276,7 @@ class CarController(CarControllerBase):
           # the TI comes back from DRIVER_OVER or a ramp-down it resumes at the stock command instead
           # of climbing from zero.
           ti_apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last,
-                                                             CS.out.steeringTorque, self.ccp)
+                                                             CS.out.steeringTorque, limits)
 
     if self.ti_ceiling_guard is not None:
       # A command held at 800 faulted the TI for ~31 s. The ceiling is 700 now, which never tripped it,

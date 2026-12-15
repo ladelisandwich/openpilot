@@ -26,6 +26,12 @@ class CarControllerParams:
       self.STEER_DELTA_UP = 10             # torque increase per refresh
       self.STEER_DELTA_DOWN = 25           # torque decrease per refresh
       self.STEER_DRIVER_ALLOWANCE = 15     # allowed driver torque before start limiting
+      # Always-on-lateral steering while openpilot is not engaged, with the Torque Interceptor (carcontroller): the
+      # TI's sensor reads 3-4 with resting hands and calls 6 a press, so at 15 the limiter barely acts. In the 45--12
+      # lateral-only stretch 83% of the frames commanding more than half the range had the driver pushing the other way
+      # with 17-30 units, and the output was cut by about 16%. From 8, 20 units of opposing torque leave 320 counts
+      # instead of 600, and 28 leave none. Engaged steering keeps 15.
+      self.STEER_DRIVER_ALLOWANCE_LAT_ONLY = 8
       self.STEER_DRIVER_MULTIPLIER = 40     # weight driver torque
       self.STEER_DRIVER_FACTOR = 1         # from dbc
       self.STEER_ERROR_MAX = 350           # max delta between torque cmd and torque motor
