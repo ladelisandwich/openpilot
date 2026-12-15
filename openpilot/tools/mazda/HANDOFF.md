@@ -142,6 +142,23 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). 
   of a space and pulling away with the wheel turned: no steering until about 7 mph.
 
 
+## Excessive Actuation: acknowledge it on the StarPilot Home (2026-12-15, branch `sp7-cand-d`)
+
+After any Excessive Actuation trip selfdrived sets `Offroad_ExcessiveActuation`, and hardwared's `no_excessive_actuation`
+startup condition keeps the device offroad while that key exists, Force On-road included (SPEC C6). The stock offroad
+alerts panel with its "Acknowledge Excessive Actuation" button is not part of the StarPilot shell, so after the 4f trip
+(20:09:05) nothing on screen could bring openpilot back.
+
+- The LARGE Home (comma 3X: `selfdrive/ui/ui.py` picks `StarMainLayout` once the reviewed assets validate) now shows, in
+  place of the records column while the key exists: the alert's own text with its lateral/longitudinal, "openpilot will not
+  start until acknowledged", and an "Acknowledge Excessive Actuation" button that removes that one key, as the stock
+  button does (`starpilot/ui/home_state.py` state, action and geometry; `home.py` the panel; `runtime_snapshot.py` reads
+  the key on Home only; `runtime_app.py` the action). The check and the flag itself are unchanged. The compact (mici)
+  Home is unchanged.
+- **Owner, once this build is installed:** if the device stays offroad, open Home and press the button (or remove
+  `Offroad_ExcessiveActuation` over SSH). It goes onroad at the next ignition.
+
+
 ## StarPilot 7: the first drives and what changed after them (2026-11-25, PC session)
 
 The owner's findings after the first sp7 drives (routes `0000000a--0fb6848ddf` and `0000000b--62399ad21f`, 7 min

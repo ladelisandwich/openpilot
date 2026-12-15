@@ -19,6 +19,20 @@ class HomeActionKind(StrEnum):
   OPEN_TOGGLES = "open_toggles"
   OPEN_PAIRING = "open_pairing"
   SET_EXPERIMENTAL = "set_experimental"
+  ACKNOWLEDGE_EXCESSIVE_ACTUATION = "acknowledge_excessive_actuation"
+
+
+# Offroad_ExcessiveActuation keeps the device offroad (hardwared's no_excessive_actuation startup condition) until it is
+# acknowledged; the stock offroad-alerts panel that offers that is not part of this shell, so Home shows it (LARGE).
+EXCESSIVE_ACTUATION_NOTE = "openpilot will not start until acknowledged"
+EXCESSIVE_ACTUATION_BUTTON = "Acknowledge Excessive Actuation"
+
+
+def excessive_actuation_rects(paired: bool) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
+  """LARGE Home: the Excessive Actuation panel over the records column (below PAIR DEVICE when unpaired) and its
+  acknowledge button, each as (x, y, width, height)."""
+  top = 295. if paired else 445.
+  return (1370., top, 750., 1040. - top), (1400., 1040. - 30. - 130., 690., 130.)
 
 
 @dataclass(frozen=True)
@@ -79,6 +93,7 @@ class HomeState:
   metric: bool = False
   temperature_high: bool = False
   jetlink: str = "off"
+  excessive_actuation: str = ""  # the Offroad_ExcessiveActuation alert text while the param exists, else ""
 
 
 @dataclass(frozen=True)
@@ -144,6 +159,10 @@ class HomeInput:
       self.emit(HomeAction(HomeActionKind.OPEN_TOGGLES))
     elif not state.paired and 1370 <= px <= 2120 and 300 <= py <= 430 and 1370 <= x <= 2120 and 300 <= y <= 430:
       self.emit(HomeAction(HomeActionKind.OPEN_PAIRING))
+    elif state.excessive_actuation:
+      bx, by, bw, bh = excessive_actuation_rects(state.paired)[1]
+      if bx <= px <= bx + bw and by <= py <= by + bh and bx <= x <= bx + bw and by <= y <= by + bh:
+        self.emit(HomeAction(HomeActionKind.ACKNOWLEDGE_EXCESSIVE_ACTUATION))
 
   def cancel(self) -> None:
     self._press = None

@@ -15,7 +15,8 @@ from openpilot.starpilot.ui import clip
 
 from openpilot.starpilot.ui.home_colors import draw_mode_banner_gradient, mode_atom_color
 from openpilot.starpilot.ui.home_geometry import outside_rounded_border
-from openpilot.starpilot.ui.home_state import HomeMode, HomeState
+from openpilot.starpilot.ui.home_state import (EXCESSIVE_ACTUATION_BUTTON, EXCESSIVE_ACTUATION_NOTE, HomeMode, HomeState,
+                                               excessive_actuation_rects)
 from openpilot.starpilot.ui.moon import draw_moon
 from openpilot.starpilot.ui.home_stats import DriveStatsDashboard
 from openpilot.starpilot.ui.presentation import BitmapFonts, FontRole, Profile
@@ -142,12 +143,57 @@ class HomeView:
       dashboard.render_overview(rl.Rectangle(340, 145, 1005, 895))
       dashboard.render_records(rl.Rectangle(1370, 295, 750, 745))
     self._mode_banner(state, rl.Rectangle(1370, 145, 750, 125))
+    if state.excessive_actuation:
+      self._excessive_actuation(state)
     if not state.paired:
       pair = rl.Rectangle(1370, 300, 750, 130)
       rl.draw_rectangle_rounded(pair, 0.16, 10, rl.Color(24, 47, 67, 255))
       rl.draw_rectangle_rounded_lines_ex(pair, 0.16, 10, 4, rl.Color(87, 176, 229, 255))
       self._label("PAIR DEVICE", FontRole.SEMI_BOLD, 43,
                   rl.Rectangle(pair.x + 35, pair.y + 10, pair.width - 70, pair.height - 20))
+
+  def _wrap(self, text, role, size, width):
+    lines, current = [], ""
+    for word in text.split():
+      candidate = f"{current} {word}" if current else word
+      if current and self._measure(candidate, role, size).width > width:
+        lines.append(current)
+        current = word
+      else:
+        current = candidate
+    return [*lines, current] if current else lines
+
+  def _excessive_actuation(self, state: HomeState):
+    """The Offroad_ExcessiveActuation alert in place of the records column (PAIR DEVICE is drawn over it afterwards when
+    unpaired), with the button that clears it (HomeInput)."""
+    red = rl.Color(201, 34, 49, 255)
+    (x, y, width, height), (bx, by, bw, bh) = excessive_actuation_rects(state.paired)
+    rl.draw_rectangle(1366, 291, 758, 753, rl.BLACK)
+    panel = rl.Rectangle(x, y, width, height)
+    rl.draw_rectangle_rounded(panel, 0.04, 12, rl.Color(46, 14, 18, 255))
+    rl.draw_rectangle_rounded_lines_ex(panel, 0.04, 12, 4, red)
+    self._text("Excessive Actuation", FontRole.BOLD, 46, x + 35, y + 25)
+    # the note sits right above the button; the alert text fills the space between the title and the note
+    note = [(line, self._measure(line, FontRole.SEMI_BOLD, 34).height)
+            for line in self._wrap(EXCESSIVE_ACTUATION_NOTE, FontRole.SEMI_BOLD, 34, width - 70)]
+    note_y = by - 20 - sum(h + 6 for _, h in note)
+    for line, h in note:
+      self._text(line, FontRole.SEMI_BOLD, 34, x + 35, note_y, rl.WHITE)
+      note_y += h + 6
+    text_y, bottom = y + 95, by - 20 - sum(h + 6 for _, h in note) - 15
+    for line in self._wrap(state.excessive_actuation, FontRole.NORMAL, 32, width - 70):
+      h = self._measure(line, FontRole.NORMAL, 32).height
+      if text_y + h > bottom:
+        break
+      self._text(line, FontRole.NORMAL, 32, x + 35, text_y, rl.Color(255, 255, 255, 220))
+      text_y += h + 6
+    button = rl.Rectangle(bx, by, bw, bh)
+    rl.draw_rectangle_rounded(button, 0.2, 10, red)
+    size = 40
+    while size > 28 and self._measure(EXCESSIVE_ACTUATION_BUTTON, FontRole.SEMI_BOLD, size).width > bw - 40:
+      size -= 2
+    label = self._measure(EXCESSIVE_ACTUATION_BUTTON, FontRole.SEMI_BOLD, size)
+    self._text(EXCESSIVE_ACTUATION_BUTTON, FontRole.SEMI_BOLD, size, bx + (bw - label.width) / 2, by + (bh - label.height) / 2)
 
   def _sidebar(self, state: HomeState):
     self._icon("images/button_settings.png", 200, 117, 50, 35)

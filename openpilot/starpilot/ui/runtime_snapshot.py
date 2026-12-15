@@ -208,6 +208,21 @@ def _flag(params: Any, key: str) -> bool:
     return False
 
 
+def excessive_actuation_text(params: Any) -> str:
+  """Offroad_ExcessiveActuation worded as the stock offroad alerts word it (its "%1" is the extra: lateral or
+  longitudinal); "" without the param. Present means hardwared keeps the device offroad until Home's button removes it,
+  so a value that does not carry the stock text still shows the panel."""
+  try:
+    alert = params.get("Offroad_ExcessiveActuation")
+  except (KeyError, OSError, ValueError, RuntimeError):
+    return ""
+  if alert is None:
+    return ""
+  if isinstance(alert, dict) and isinstance(alert.get("text"), str) and alert["text"].strip():
+    return " ".join(alert["text"].replace("%1", str(alert.get("extra") or "")).split())
+  return "Excessive actuation detected on your last drive."
+
+
 def _commit_date(raw: str) -> str:
   try:
     return datetime.fromtimestamp(int(raw.strip("'").split()[0]), UTC).strftime("%b %-d")
@@ -817,7 +832,8 @@ class RuntimeSnapshotAdapter:
                      recording_audio=bool(ui.recording_audio), bluetooth=bluetooth,
                      gpu_present=gpu_present, gpu_active=gpu_active, branch=_text(params, "GitBranch"),
                      gpu_state=getattr(getattr(ui, "chestnut_state", None), "value", "disconnected"),
-                     jetlink=jetlink)
+                     jetlink=jetlink,
+                     excessive_actuation=excessive_actuation_text(params) if mode == ShellMode.HOME else "")
 
     settings_pages = (Destination.STAR, Destination.DEVICE, Destination.NETWORK, Destination.SOFTWARE, Destination.TOGGLES,
                       Destination.DRIVING_CONTROLS, Destination.SOUNDS, Destination.APPEARANCE,

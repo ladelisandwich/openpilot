@@ -91,6 +91,8 @@ GROUPS: dict[str, Group] = {
   'ui-mazda': Group(('openpilot/starpilot/ui/tests/test_onroad_mazda_hybrid.py',
                      'openpilot/starpilot/ui/tests/test_mazda_hybrid_mode_display.py',
                      'openpilot/starpilot/ui/tests/test_mazda_toggles.py',
+                     'openpilot/starpilot/ui/tests/test_home_excessive_actuation.py',
+                     'openpilot/starpilot/ui/tests/test_home_actions.py',
                      'openpilot/selfdrive/ui/tests/test_mazda_lat_smooth.py',
                      'openpilot/selfdrive/ui/tests/test_prime_state.py')),
   'tethering': Group(('openpilot/system/ui/lib/tests/test_tethering_auto.py',

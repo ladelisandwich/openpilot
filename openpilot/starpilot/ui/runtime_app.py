@@ -1564,6 +1564,9 @@ class StarShellSession:
         self._on_pairing()
       elif action.kind == HomeActionKind.OPEN_PAIRING:
         self._unavailable("device pairing")
+      elif action.kind == HomeActionKind.ACKNOWLEDGE_EXCESSIVE_ACTUATION:
+        # as the stock offroad alert's button does: this key only; hardwared lets the device start again without it
+        ui_state.params.remove("Offroad_ExcessiveActuation")
       else:
         self._unavailable("experimental mode owner")
     elif request.source == "settings":
