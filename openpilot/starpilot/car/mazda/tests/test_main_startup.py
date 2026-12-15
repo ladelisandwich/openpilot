@@ -303,3 +303,13 @@ def test_native_grant_grace_is_400_ms_for_ti_re_and_200_ms_for_param_0():
                               now_ns=since + waited_ms * 1_000_000, pending_since_ns=since)[2]
   assert not reset_at(265, 399) and reset_at(265, 400)
   assert not reset_at(0, 199) and reset_at(0, 200)
+
+
+def test_a_carparams_without_the_fields_is_not_the_ti_car():
+  # Dom's owner-agnostic tests (aol/tests/test_full_engagement.py) build this intent with a bare namespace CarParams
+  from types import SimpleNamespace
+  cp = SimpleNamespace(carFingerprint='', flags=0, safetyConfigs=[SimpleNamespace(safetyParam=0)])
+  intent = MazdaStockCardIntent(cp, AolSettings(True, 0., 0, 0, (0, 0, 0), (0, 0, 0)))
+  for now in range(1, 300):
+    intent.update(driving().as_reader(), now_ns=now * 10_000_000, fault_active=False)
+  assert intent.startup_arms == 0 and not intent.allowed_latch

@@ -18,6 +18,15 @@ TI_RE_STARTUP_RETRY_GAP_NS = 2_000_000_000   # between two startup arms
 TI_RE_STARTUP_MAX_DRIVER_TORQUE = 15
 
 
+def _ti_re(cp) -> bool:
+  """stock_aol.ti_re_qualified for this intent's CarParams. A CarParams that lacks the fields (Dom's owner-agnostic tests
+  build this intent with a bare namespace) is not the TI car: it keeps Dom's param-0 startup arm."""
+  try:
+    return ti_re_qualified(cp, marked_only=True)
+  except (AttributeError, TypeError, ValueError, IndexError):
+    return False
+
+
 class MazdaStockCardIntent(AolCardIntent):
   observe_stock_engagement = True
 
@@ -53,7 +62,7 @@ class MazdaStockCardIntent(AolCardIntent):
       self.startup_closed = True  # the panda granted after a startup arm (TI_RE only arms one): no retry from here on
     if not self.startup_main_pending or not qualified(self.cp, marked_only=True):
       return
-    ti_re = ti_re_qualified(self.cp, marked_only=True)
+    ti_re = _ti_re(self.cp)
     if CS.steerFaultPermanent or CS.accFaulted:
       self.startup_main_pending = False
       return
@@ -162,8 +171,7 @@ class MazdaStockCardIntent(AolCardIntent):
       self.main_neutral = False
     startup_main = False
     # only while the startup arm can still change something: a capnp CarParams check costs ~14 us on the PC per call
-    ti_re = bool((self.startup_main_pending or (self.startup_latched and not self.startup_closed)) and
-                 ti_re_qualified(self.cp, marked_only=True))
+    ti_re = bool((self.startup_main_pending or (self.startup_latched and not self.startup_closed)) and _ti_re(self.cp))
     if self.startup_main_pending and healthy and not ti_re:
       eligible = bool(available and not state.cruiseState.enabled and self.settings.enabled and
         self.main_action != AOL_TOGGLE and self.lkas_action != AOL_TOGGLE and

@@ -72,8 +72,9 @@ GROUPS: dict[str, Group] = {
                         note='libsafety is compiled from the C sources at test time, so header edits are live'),
   'aol-mazda': Group(('openpilot/starpilot/aol/tests',), ('-k', 'mazda or Mazda'),
                      note='the Mazda cases of the 13k-test AOL suite; ~12 s'),
-  'starpilot-mazda': Group(('openpilot/starpilot/car/mazda/tests',),
-                           note="card's and selfdrived's Mazda hooks and their call sites, flag consistency (C, C++, Python)"),
+  'starpilot-mazda': Group(('openpilot/starpilot/car/mazda/tests', 'openpilot/starpilot/aol/tests/test_full_engagement.py'),
+                           note="card's and selfdrived's Mazda hooks and their call sites, flag consistency (C, C++, Python); " +
+                                "Dom's every-intent-owner engagement cases, whose ids -k mazda does not select"),
   'card': Group(('openpilot/selfdrive/car/tests/test_init_lifecycle.py',)),
   'cruise': Group(('openpilot/selfdrive/car/tests/test_cruise_speed.py',)),
   'lateral-ti': Group(('openpilot/selfdrive/controls/tests/test_latcontrol_mazda_ti.py',
