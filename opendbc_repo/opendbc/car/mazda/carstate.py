@@ -1,9 +1,11 @@
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.values import CarControllerParams, DBC, LKAS_LIMITS, MazdaSafetyFlags, TI_STATE
 from opendbc.car.mazda.stock_aol import qualified, ti_re_qualified
+from opendbc.car.mazda.torque_interceptor import violation_name
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
@@ -49,9 +51,14 @@ class CarState(CarStateBase):
     self.crz_btns_pressed = False
     self.crz_btns_age_ns = 0
     self.pedals_age_ns = 0
-    # the fork's Torque Interceptor with radar emulation: a wheel speed of raw 0xFFFE/0xFFFF holds the last real one
-    self.hold_invalid_wheel_speeds = ti_re_qualified(CP)
+    # the fork's Torque Interceptor with radar emulation: a wheel speed of raw 0xFFFE/0xFFFF holds the last real one, and
+    # every Torque Interceptor fault is logged (_log_ti_fault)
+    ti_re = ti_re_qualified(CP)
+    self.hold_invalid_wheel_speeds = ti_re
     self.wheel_speeds_last = (0.0, 0.0, 0.0, 0.0)
+    self.log_ti_faults = ti_re
+    self.ti_seen_run = False
+    self.ti_fault_ns: int | None = None
     self.acc_active_last = False
     self.lkas_allowed_speed = False
     self.cam_lkas = 0
@@ -96,6 +103,24 @@ class CarState(CarStateBase):
   @property
   def fsc_settled(self) -> bool:
     return self.fsc_settled_frames >= CarControllerParams.FSC_SETTLE_FRAMES
+
+  def _log_ti_fault(self, ts_ns: int, v_ego: float, driver_torque: float) -> None:
+    """One carlog when the Torque Interceptor faults (OFF or DISCOVER after it has run, or a violation code) and one when
+    it runs again. Nothing else reports one above about 45 km/h, where steerFaultTemporary (it needs LKAS_BLOCK) is never
+    set: route 0000004f seg 6, 20:07:16.407-47.706, 31 s off with 0x33 TK_WLOAD at 44 mph and no event; the logs had to
+    be decoded from bus 1. Logging only: nothing in control reads it."""
+    if ts_ns == 0:
+      return
+    fault = self.ti_seen_run and (self.ti_state in (TI_STATE.DISCOVER, TI_STATE.OFF) or self.ti_violation != 0)
+    if fault and self.ti_fault_ns is None:
+      self.ti_fault_ns = ts_ns
+      carlog.warning({"event": "mazdaTiFault", "state": int(self.ti_state), "viol": violation_name(int(self.ti_violation)),
+                      "vEgo": round(v_ego, 2), "driverTorque": int(driver_torque)})
+    elif not fault and self.ti_fault_ns is not None:
+      carlog.warning({"event": "mazdaTiFault", "stage": "running", "afterS": round((ts_ns - self.ti_fault_ns) * 1e-9, 1)})
+      self.ti_fault_ns = None
+    if self.ti_state == TI_STATE.RUN:
+      self.ti_seen_run = True
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -169,6 +194,8 @@ class CarState(CarStateBase):
 
       ret.steeringPressed = abs(ret.steeringTorque) > LKAS_LIMITS.TI_STEER_THRESHOLD
       self.ti_lkas_allowed = not self.ti_ramp_down and self.ti_state == TI_STATE.RUN
+      if self.log_ti_faults:
+        self._log_ti_fault(cp_body.ts_nanos["TI_FEEDBACK"]["STATE"], ret.vEgo, ret.steeringTorque)
     else:
       ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
       ret.steeringPressed = abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD
