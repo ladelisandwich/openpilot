@@ -55,8 +55,9 @@ def temporary_restriction(cp, state):
 
 
 def ti_re_lateral_only_restricted(cp, state):
-  return bool(ti_re_qualified(cp, marked_only=True) and
-              (state.vEgo < TI_RE_LAT_ONLY_RESUME_MPS or state.doorOpen or state.seatbeltUnlatched))
+  # the state first: at speed with the doors shut (most frames) the CarParams check is not needed
+  return bool((state.vEgo < TI_RE_LAT_ONLY_RESUME_MPS or state.doorOpen or state.seatbeltUnlatched) and
+              ti_re_qualified(cp, marked_only=True))
 
 
 NATIVE_GRANT_GRACE_NS = 200_000_000

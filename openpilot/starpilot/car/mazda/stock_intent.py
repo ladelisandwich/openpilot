@@ -48,12 +48,12 @@ class MazdaStockCardIntent(AolCardIntent):
     from openpilot.starpilot.aol.transport_pause import _healthy_transport_native, availability_only
 
     self.startup_native_ready = False
-    ti_re = ti_re_qualified(self.cp, marked_only=True)
-    if (ti_re and self.startup_arms and native is not None and native.requestedLateral and native.lateralAllowed and
-        native.observedMonoTime >= self.startup_arm_ns):
-      self.startup_closed = True  # the panda granted after a startup arm: no retry from here on
+    if (self.startup_arms and not self.startup_closed and native is not None and native.requestedLateral and
+        native.lateralAllowed and native.observedMonoTime >= self.startup_arm_ns):
+      self.startup_closed = True  # the panda granted after a startup arm (TI_RE only arms one): no retry from here on
     if not self.startup_main_pending or not qualified(self.cp, marked_only=True):
       return
+    ti_re = ti_re_qualified(self.cp, marked_only=True)
     if CS.steerFaultPermanent or CS.accFaulted:
       self.startup_main_pending = False
       return
@@ -161,7 +161,9 @@ class MazdaStockCardIntent(AolCardIntent):
       self.cancel_ticks = 0
       self.main_neutral = False
     startup_main = False
-    ti_re = ti_re_qualified(self.cp, marked_only=True)
+    # only while the startup arm can still change something: a capnp CarParams check costs ~14 us on the PC per call
+    ti_re = bool((self.startup_main_pending or (self.startup_latched and not self.startup_closed)) and
+                 ti_re_qualified(self.cp, marked_only=True))
     if self.startup_main_pending and healthy and not ti_re:
       eligible = bool(available and not state.cruiseState.enabled and self.settings.enabled and
         self.main_action != AOL_TOGGLE and self.lkas_action != AOL_TOGGLE and
