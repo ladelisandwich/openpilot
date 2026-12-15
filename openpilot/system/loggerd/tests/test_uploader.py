@@ -2,13 +2,17 @@ import os
 import threading
 import logging
 import json
+import time
 from pathlib import Path
+
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.parameterized import parameterized
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.loggerd.uploader import clear_locks, main, Uploader, UPLOAD_ATTR_NAME, UPLOAD_ATTR_VALUE
 
-from openpilot.system.loggerd.tests.loggerd_tests_common import UploaderTestCase
+import openpilot.system.loggerd.uploader as uploader_module
+from openpilot.system.loggerd.tests.loggerd_tests_common import MockApi, MockResponse, UploaderTestCase
 
 
 class FakeLogHandler(logging.Handler):
@@ -194,3 +198,29 @@ class TestUploader(UploaderTestCase):
     for f_path in f_paths:
       lock_path = f_path.with_suffix(f_path.suffix + ".lock")
       assert not lock_path.is_file(), "File lock not cleared on startup"
+
+  @parameterized.expand([(403, True), (401, True), (404, True), (429, False), (500, False)], names=("status", "refused"))
+  def test_refused_upload_url_backs_off_half_an_hour(self, mocker, status, refused):
+    # the backend refusing this device (a 4xx from upload_url, not 429) does not fix itself in two minutes, and every
+    # attempt rescans the whole log root: the next attempt is 30-35 min later, and the status is in the log
+    self.gen_files(lock=False, boot=False)
+
+    class RefusingApi(MockApi):
+      def get(self, *args, **kwargs):
+        return MockResponse('{"error": "refused"}', status)
+    mocker.patch.object(uploader_module, "Api", RefusingApi)
+    mocker.patch.object(uploader_module, "allow_sleep", True)
+    end_event = threading.Event()
+    sleeps = []
+    fake_time = mocker.Mock(wraps=time)
+    fake_time.sleep.side_effect = lambda seconds: sleeps.append(seconds) or end_event.set()
+    mocker.patch.object(uploader_module, "time", fake_time)
+    failed = mocker.patch.object(uploader_module.cloudlog, "event", wraps=uploader_module.cloudlog.event)
+    main(end_event)
+    assert len(sleeps) == 1
+    if refused:
+      assert uploader_module.REJECTED_BACKOFF_S <= sleeps[0] <= uploader_module.REJECTED_BACKOFF_S + uploader_module.REJECTED_JITTER_S
+    else:
+      assert sleeps[0] <= 0.4  # the usual doubling from 0.1 s
+    exc = next(call.kwargs["exc"] for call in failed.call_args_list if call.args[0] == "upload_failed")
+    assert f"HTTP {status}" in str(exc[0])

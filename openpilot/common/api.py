@@ -18,6 +18,7 @@ class Api:
   def __init__(self, dongle_id):
     self.dongle_id = dongle_id
     self.jwt_algorithm, self.private_key, _ = get_key_pair()
+    self._signing_key = None
 
   def get(self, *args, **kwargs):
     return self.request('GET', *args, **kwargs)
@@ -31,6 +32,11 @@ class Api:
   def get_token(self, payload_extra=None, expiry_hours=1):
     if self.private_key is None:
       raise RuntimeError("private key is not configured")
+    if self._signing_key is None:
+      # Parsing and validating the PEM costs tens of ms on the device's little cores; once per Api, not per token
+      from cryptography.hazmat.primitives.serialization import load_pem_private_key
+      pem = self.private_key.encode() if isinstance(self.private_key, str) else self.private_key
+      self._signing_key = load_pem_private_key(pem, password=None)
     now = datetime.now(UTC).replace(tzinfo=None)
     payload = {
       'identity': self.dongle_id,
@@ -40,7 +46,7 @@ class Api:
     }
     if payload_extra is not None:
       payload.update(payload_extra)
-    token = jwt.encode(payload, self.private_key, algorithm=self.jwt_algorithm)
+    token = jwt.encode(payload, self._signing_key, algorithm=self.jwt_algorithm)
     if isinstance(token, bytes):
       token = token.decode('utf8')
     return token

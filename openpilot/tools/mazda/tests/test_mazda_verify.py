@@ -75,6 +75,9 @@ def test_glob_semantics():
   ('openpilot/starpilot/ui/tests/test_mazda_toggles.py', {'ui-mazda'}, set()),
   ('openpilot/common/params.py', {'params', 'starpilot-mazda'}, set()),
   ('openpilot/starpilot/car/mazda/tests/test_low_set_speed.py', {'starpilot-mazda'}, set()),
+  ('openpilot/system/athena/athenad.py', {'athena'}, set()),
+  ('openpilot/common/api.py', {'athena'}, set()),
+  ('openpilot/system/loggerd/uploader.py', {'athena'}, set()),
   ('opendbc_repo/opendbc/safety/tests/test_mazda.py', {'safety-mazda'}, set()),
 ])
 def test_map(path, groups, rebuild):

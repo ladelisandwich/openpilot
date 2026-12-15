@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable
 
 import requests
 from requests.adapters import HTTPAdapter, DEFAULT_POOLBLOCK
-from websocket import (ABNF, WebSocket, WebSocketException, WebSocketTimeoutException,
+from websocket import (ABNF, WebSocket, WebSocketConnectionClosedException, WebSocketException, WebSocketTimeoutException,
                        create_connection)
 
 import openpilot.cereal.messaging as messaging
@@ -62,6 +62,13 @@ LOCAL_PORT_WHITELIST = {22, }  # SSH
 LOG_ATTR_NAME = CLOUD_PROVIDER.upload_attribute
 LOG_ATTR_VALUE_MAX_UNIX_TIME = int.to_bytes(2147483647, 4, sys.byteorder)
 RECONNECT_TIMEOUT_S = 70
+# A connection that ends sooner than this was not a healthy session: it counts as a failed attempt, so a server that
+# accepts the upgrade and then drops the socket (e.g. rejecting this device) gets exponential backoff, not a reconnect
+# every ~2 s with 13 new threads, a TLS handshake, a JWT and a swaglog scan each time.
+HEALTHY_CONNECTION_S = 60.
+# Swaglogs are only forwarded on a connection that has stayed up this long, so a socket the server is about to
+# close never carries a (up to 256 KB) forwardLogs push over the cellular link.
+LOG_FORWARD_DELAY_S = 10.
 
 RETRY_DELAY = 10  # seconds
 MAX_RETRY_COUNT = 30  # Try for at most 5 minutes if upload fails immediately
@@ -286,7 +293,9 @@ def cb(sm, item, tid, end_event: threading.Event, sz: int, cur: int) -> None:
 
 
 def upload_handler(end_event: threading.Event) -> None:
-  sm = messaging.SubMaster(['deviceState'])
+  # Created on the first item: every new msgq subscriber takes a reader slot on deviceState that is only reclaimed by
+  # evicting all of its readers (msgq.cc msgq_init_subscriber), and these threads are recreated on every connection.
+  sm: messaging.SubMaster | None = None
   tid = threading.get_ident()
 
   while not end_event.is_set():
@@ -294,6 +303,8 @@ def upload_handler(end_event: threading.Event) -> None:
 
     try:
       cur_upload_items[tid] = item = replace(upload_queue.get(timeout=1), current=True)
+      if sm is None:
+        sm = messaging.SubMaster(['deviceState'])
 
       if item.id in cancelled_uploads:
         cancelled_uploads.remove(item.id)
@@ -307,6 +318,10 @@ def upload_handler(end_event: threading.Event) -> None:
 
       # Check if uploading over metered connection is allowed
       sm.update(0)
+      if not item.allow_cellular and not sm.recv_time['deviceState']:
+        # the subscriber is new and holds an empty deviceState (networkMetered False): wait for hardwared's next one (2 Hz),
+        # or an item that forbids cellular would start on LTE
+        sm.update(1000)
       metered = sm['deviceState'].networkMetered
       network_type = sm['deviceState'].networkType.raw
       if phone_uplink_active() or (metered and not item.allow_cellular and not Params().get_bool("AlwaysAllowUploads")):
@@ -866,11 +881,14 @@ def startStream(sdp: str, enabled: bool) -> dict:
 def get_logs_to_send_sorted() -> list[str]:
   # TODO: scan once then use inotify to detect file creation/deletion
   curr_time = int(time.time())  # noqa: TID251
+  # cloudlog_root() reads and validates the provider configuration file: once per scan, not once per swaglog
+  # (up to 2500 files; per-file lookups made this scan most of athenad's CPU)
+  root = cloudlog_root()
   logs = []
-  for log_entry in os.listdir(cloudlog_root()):
+  for log_entry in os.listdir(root):
     if not log_entry.startswith("swaglog."):
       continue
-    log_path = os.path.join(cloudlog_root(), log_entry)
+    log_path = os.path.join(root, log_entry)
     time_sent = 0
     try:
       value = getxattr(log_path, LOG_ATTR_NAME)
@@ -887,6 +905,8 @@ def get_logs_to_send_sorted() -> list[str]:
 
 def log_handler(end_event: threading.Event) -> None:
   if PC:
+    return
+  if end_event.wait(LOG_FORWARD_DELAY_S):
     return
 
   log_files = []
@@ -1003,11 +1023,20 @@ def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
       elif opcode == ABNF.OPCODE_PING:
         last_ping = int(time.monotonic() * 1e9)
         Params().put("LastAthenaPingTime", last_ping, block=True)
+      elif opcode == ABNF.OPCODE_CLOSE:
+        # the server's reason for ending the session (websocket-client has already answered the close)
+        code = int.from_bytes(data[:2], 'big') if len(data) >= 2 else None
+        cloudlog.event("athenad.ws_recv.server_close", code=code, reason=bytes(data[2:200]).decode('utf-8', 'replace'), error=True)
+        end_event.set()
     except WebSocketTimeoutException:
       ns_since_last_ping = int(time.monotonic() * 1e9) - last_ping
       if ns_since_last_ping > RECONNECT_TIMEOUT_S * 1e9:
         cloudlog.exception("athenad.ws_recv.timeout")
         end_event.set()
+    except WebSocketConnectionClosedException:
+      if not end_event.is_set():
+        cloudlog.event("athenad.ws_recv.closed", error=True)
+      end_event.set()
     except Exception:
       cloudlog.exception("athenad.ws_recv.exception")
       end_event.set()
@@ -1025,7 +1054,8 @@ def ws_send(ws: WebSocket, end_event: threading.Event) -> None:
     except queue.Empty:
       pass
     except Exception:
-      cloudlog.exception("athenad.ws_send.exception")
+      if not end_event.is_set():  # otherwise ws_recv already reported why the socket is gone
+        cloudlog.exception("athenad.ws_send.exception")
       end_event.set()
 
 
@@ -1075,6 +1105,7 @@ def main(exit_event: threading.Event | None = None):
   conn_start = None
   conn_retries = 0
   while exit_event is None or not exit_event.is_set():
+    connected_at = None
     try:
       if conn_start is None:
         conn_start = time.monotonic()
@@ -1087,8 +1118,8 @@ def main(exit_event: threading.Event | None = None):
       cloudlog.event("athenad.main.connected_ws", ws_uri=ws_uri, retries=conn_retries,
                      duration=time.monotonic() - conn_start)
       conn_start = None
+      connected_at = time.monotonic()
 
-      conn_retries = 0
       cur_upload_items.clear()
 
       handle_long_poll(ws, exit_event)
@@ -1097,15 +1128,24 @@ def main(exit_event: threading.Event | None = None):
     except (KeyboardInterrupt, SystemExit):
       break
     except (ConnectionError, TimeoutError, WebSocketException):
-      conn_retries += 1
       params.remove("LastAthenaPingTime")
     except Exception:
       cloudlog.exception("athenad.main.exception")
-
-      conn_retries += 1
       params.remove("LastAthenaPingTime")
 
-    time.sleep(backoff(conn_retries))
+    # Only a session that stayed up resets the backoff; one that ended right after connecting is a failed attempt
+    if connected_at is not None and time.monotonic() - connected_at >= HEALTHY_CONNECTION_S:
+      conn_retries = 0
+    else:
+      conn_retries += 1
+      if connected_at is not None:
+        cloudlog.event("athenad.main.short_session", retries=conn_retries, seconds=round(time.monotonic() - connected_at, 2))
+
+    delay = backoff(conn_retries)
+    if exit_event is not None:
+      exit_event.wait(delay)
+    else:
+      time.sleep(delay)
 
 
 if __name__ == "__main__":

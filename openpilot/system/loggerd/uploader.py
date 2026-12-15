@@ -27,6 +27,18 @@ from openpilot.starpilot.connect.provider import active_provider, owns_recording
 UPLOAD_ATTR_NAME = active_provider().upload_attribute
 UPLOAD_ATTR_VALUE = b'1'
 
+# The backend refusing this device (401/403/404 from upload_url) will not fix itself in two minutes: retry rarely,
+# because every attempt rescans the whole log root (no route can settle while nothing uploads).
+REJECTED_BACKOFF_S = 30 * 60
+REJECTED_JITTER_S = 5 * 60  # spread devices out, without doubling the half hour as the usual 0-100 % jitter would
+
+
+class UploadUrlRejected(Exception):
+  def __init__(self, status_code: int, body: str):
+    super().__init__(f"upload_url refused: HTTP {status_code} {body}")
+    self.status_code = status_code
+
+
 MAX_UPLOAD_SIZES = {
   "qlog": 25*1e6,  # can't be too restrictive here since we use qlogs to find
                    # bugs, including ones that can cause massive log sizes
@@ -90,6 +102,8 @@ class Uploader:
 
     # stats for last successfully uploaded file
     self.last_filename = ""
+    # last upload_url call was refused by the backend (device not accepted)
+    self.rejected = False
 
     self.immediate_folders = ["crash/", "boot/"]
     self.immediate_priority = {"qlog": 0, "qlog.zst": 0, "qcamera.ts": 1}
@@ -189,6 +203,8 @@ class Uploader:
     url_resp = self.api.get("v1.4/" + self.dongle_id + "/upload_url/", timeout=10, path=key, access_token=self.api.get_token())
     if url_resp.status_code == 412:
       return url_resp
+    if url_resp.status_code != 200:
+      raise UploadUrlRejected(url_resp.status_code, url_resp.text[:200])
 
     url_resp_json = json.loads(url_resp.text)
     url = url_resp_json['url']
@@ -230,8 +246,10 @@ class Uploader:
       last_exc = None
       try:
         stat = self.do_upload(key, fn)
+        self.rejected = False
       except Exception as e:
         last_exc = (e, traceback.format_exc())
+        self.rejected = isinstance(e, UploadUrlRejected) and 400 <= e.status_code < 500 and e.status_code != 429
 
       if stat is not None and stat.status_code in (200, 201, 401, 403, 412):
         self.last_filename = fn
@@ -322,9 +340,9 @@ def main(exit_event: threading.Event | None = None) -> None:
       backoff = 0.1
     else:
       cloudlog.info("upload backoff %r", backoff)
-      backoff = min(backoff*2, 120)
+      backoff = REJECTED_BACKOFF_S if uploader.rejected else min(backoff*2, 120)
     if allow_sleep:
-      time.sleep(backoff + random.uniform(0, backoff))
+      time.sleep(backoff + random.uniform(0, min(backoff, REJECTED_JITTER_S)))
 
 
 if __name__ == "__main__":
