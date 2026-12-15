@@ -2055,10 +2055,11 @@ class Car:
       self.is_metric = self.params.get_bool("IsMetric")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
       self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
-      if self.aol_card_intent is not None:
-        self.aol_card_intent.settings = read_settings(self.params)
       now = time.monotonic()
       if now >= next_cruise_read:
+        if self.aol_card_intent is not None:
+          # about 20 param files: once a second (a changed AOL setting applies within 1 s), not ten times
+          self.aol_card_intent.settings = read_settings(self.params)
         self.slc_requested_configuration = self.read_slc_configuration()
         if getattr(self, 'slc_transport_available', False):
           self.slc_match_on_engage = self.read_slc_match_on_engage()

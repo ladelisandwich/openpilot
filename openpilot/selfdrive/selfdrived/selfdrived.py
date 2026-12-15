@@ -2457,10 +2457,14 @@ class SelfdriveD:
       self.requested_experimental_mode = experimental_requested(baseline, readable, safe, safe_readable, self.CP)
 
   def params_thread(self, evt):
+    next_settings_read = 0.0
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
-      if self.aol_replay:
+      now = time.monotonic()
+      if self.aol_replay and now >= next_settings_read:
+        # about 20 param files: once a second (a changed AOL setting applies within 1 s), not ten times
         self.aol_settings = read_settings(self.params)
+        next_settings_read = now + 1.0
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.radar_recovery_enabled = self.params.get_bool("RadarRecoveryAlert")
