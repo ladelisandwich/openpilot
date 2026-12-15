@@ -18,6 +18,7 @@ from openpilot.common.swaglog import cloudlog, ForwardingHandler
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
 from opendbc.car.carlog import carlog
+from opendbc.car import frozen_params
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.gm.distance_button import GMDistanceButtons
@@ -36,6 +37,7 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import SlcWheelContext, VCruiseHelper, slc_target_kph
 from openpilot.starpilot.speed_limits import physical_actions as slc_physical
 from openpilot.starpilot.aol.intent import AolProcessFaultContext, independent_axis_requested, read_settings
+from openpilot.starpilot.aol.preload import install as install_frozen_predicates, preload
 from openpilot.starpilot.aol.transport_pause import TransportPauseFeedback, cp_identity
 from opendbc.car.honda.stock_aol import (
   qualified as qualified_honda_stock_aol, native_observation as honda_native_observation,
@@ -72,9 +74,9 @@ from openpilot.starpilot.car.hyundai.aol import aol_safety_config as hyundai_aol
 from openpilot.starpilot.car.hyundai.aol import retained_shared_long_cancel_intent as hkg_cancel_intent_retained
 from openpilot.starpilot.car.ford.aol import (brake_pause_active as ford_brake_pause_active,
                                                awaiting_initial_request as ford_awaiting_initial_request)
-from openpilot.starpilot.aol.runtime import AXIS_MAX_AGE_NS, current_axis, current_native
+from openpilot.starpilot.aol.runtime import AXIS_MAX_AGE_NS, current_axis, current_native as runtime_current_native
 from openpilot.starpilot.aol.vehicle import create_intent as create_aol_intent, native_latch_rejected, policy_for as aol_policy_for
-from openpilot.starpilot.aol.wire import IntentState, encode_intent
+from openpilot.starpilot.aol.wire import SAFETY_SERVICE, IntentState, encode_intent
 from openpilot.starpilot.conditional_mode.manual import Button, ButtonTracker, IoniqMediaMapCache, WheelMapCache, Press, ioniq6_media_eligible
 from openpilot.starpilot.longitudinal.ioniq6_start import eligible as ioniq6_long_eligible
 from opendbc.car.gm.aol import qualified_gm
@@ -109,6 +111,41 @@ DISTANCE_GESTURE_KEYS = {Press.SHORT: ('DistanceButtonControl', 0),
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
+
+_native_memo: tuple | None = None
+
+
+def current_native(sm, CP, *, now_ns: int, axis_session_id: str | None = None):
+  """runtime.current_native, validated once per step: state_update asks up to three times with the same inputs.
+
+  Reused only for card's frozen CarParams (opendbc/car/frozen_params.py), the same SubMaster frame, clock, session and
+  safety-wire message and flags; the result is a frozen SafetyState."""
+  global _native_memo
+  if not frozen_params.frozen(CP):
+    return runtime_current_native(sm, CP, now_ns=now_ns, axis_session_id=axis_session_id)
+  try:
+    wire = sm[SAFETY_SERVICE]
+    key = (sm.frame, now_ns, axis_session_id, int(sm.logMonoTime[SAFETY_SERVICE]), bool(sm.valid[SAFETY_SERVICE]),
+           bool(sm.alive[SAFETY_SERVICE]), bool(sm.seen[SAFETY_SERVICE]))
+  except Exception:
+    return runtime_current_native(sm, CP, now_ns=now_ns, axis_session_id=axis_session_id)
+  memo = _native_memo
+  if memo is not None and memo[0] is sm and memo[1] is CP and memo[2] is wire and memo[3] == key:
+    return memo[4]
+  native = runtime_current_native(sm, CP, now_ns=now_ns, axis_session_id=axis_session_id)
+  _native_memo = (sm, CP, wire, key, native)
+  return native
+
+
+def guard_car_params(card) -> None:
+  """Every CarParams write is in Car.__init__: card's first step freezes CP, so its pure predicates are computed once per
+  drive (opendbc/car/frozen_params.py), and every later step checks it is still what was frozen (frozen_params.refresh).
+  A card built without __init__ (Dom's tests) never freezes."""
+  if getattr(card, 'car_params_freeze_pending', False):
+    frozen_params.freeze(card.CP)
+    card.car_params_freeze_pending = False
+  elif frozen_params.frozen(getattr(card, 'CP', None)) and frozen_params.refresh(card.CP):
+    cloudlog.event('card.car_params_changed', error=True)
 
 
 def obd_callback(params: Params) -> ObdCallback:
@@ -172,6 +209,7 @@ class Car:
   mazda_hooks = None  # starpilot/car/mazda/card_hooks.py, set in __init__ for a Mazda
 
   def __init__(self, CI=None, RI: RadarInterfaceBase | None = None, startup_owner=None) -> None:
+    preload()  # every lazily imported module now, before CAN arrives, not at its first use mid-drive
     prewarm_cache_contracts(("CarParamsCache", "CarParamsPersistent", "CarParamsPrevRoute"))
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.params = Params()
@@ -497,6 +535,9 @@ class Car:
     self.ioniq6_init_complete = True
     if self.ioniq6_long_prearmed and self.ioniq6_readiness_staged:
       self.ci_initialized = True
+    # the CarParams predicates' once-per-drive wrappers (starpilot/aol/preload.py); CP itself is frozen at the first step
+    install_frozen_predicates()
+    self.car_params_freeze_pending = True
 
   def read_slc_configuration(self):
     settings = slc_runtime_settings(self.params, self.CP, os.environ)
@@ -1961,6 +2002,7 @@ class Car:
       self.publish_sendcan(can_sends, valid=False)
 
   def step(self):
+    guard_car_params(self)
     CS, RD = self.state_update(defer_radar=True)
 
     if self.vehicle_startup.owner is not None:

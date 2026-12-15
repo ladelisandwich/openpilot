@@ -38,6 +38,7 @@ from openpilot.starpilot.aol.runtime import (
   ordinary_axis_acknowledged,
   refresh_expired_lateral_snapshot,
 )
+from openpilot.starpilot.aol.preload import preload
 from openpilot.starpilot.aol.transition_diagnostic import TransitionDiagnostic
 from openpilot.starpilot.aol.vehicle import policy_for as axis_policy_for, ordinary_axis_request_allowed, allow_lateral_onset
 from openpilot.starpilot.lateral.lane_centering import (
@@ -935,6 +936,7 @@ def main():
       cloudlog.warning("Controls normal scheduling preference unavailable")
   else:
     set_core_affinity([4, 5])
+  preload()  # every lazily imported module now (off card's core), not at its first use mid-drive
   controls.run()
 
 

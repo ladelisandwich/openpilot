@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from capnp.lib.capnp import _DynamicStructReader
+
 from opendbc.car.structs import car
 from openpilot.starpilot.aol.panda_faults import blocking_fault_mask
 from openpilot.starpilot.aol.vehicle import native_admission_key, native_matches_cp, native_profile_supported
@@ -161,8 +163,24 @@ def current_native(sm, CP, *, now_ns: int, axis_session_id: str | None = None):
   return state
 
 
+_reverse_pause_memo = None  # (car_state, samples, result) of the last call with received (read-only) messages
+
+
 def known_reverse_pause(car_state, samples=()) -> bool:
   """Include the known Neutral transition into and out of Reverse."""
+  global _reverse_pause_memo
+  memo = _reverse_pause_memo
+  if memo is not None and memo[0] is car_state and memo[1] is samples:
+    return memo[2]
+  result = _known_reverse_pause(car_state, samples)
+  # selfdrived asks three times a frame with the same received carState and sample tuple, which cannot change
+  if (type(car_state) is _DynamicStructReader and type(samples) is tuple and
+      all(type(sample) is tuple and type(sample[0]) is _DynamicStructReader for sample in samples)):
+    _reverse_pause_memo = (car_state, samples, result)
+  return result
+
+
+def _known_reverse_pause(car_state, samples=()) -> bool:
   states = [car_state, *(state for state, _ in samples)]
   gears = car.CarState.GearShifter
   return bool(all(valid for _, valid in samples) and

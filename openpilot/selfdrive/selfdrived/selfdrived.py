@@ -44,6 +44,23 @@ from openpilot.starpilot.car.hyundai.aol import qualified_ioniq6
 from opendbc.car.gm.values import GMFlags, is_volt_ascm_longitudinal
 from openpilot.starpilot.aol.intent import read_settings
 from openpilot.starpilot.aol.intent_companion import IntentCompanion
+from capnp.lib.capnp import _DynamicStructReader
+from opendbc.car.frozen_params import frozen as frozen_car_params
+from openpilot.starpilot.aol.preload import freeze as freeze_car_params, preload
+# _decide_aol_axes, twice a frame: imported once here, not 28 times a frame
+from openpilot.starpilot.car.gm.aol import physical_cancel_lateral_allowed, stock_ascm_independent_lateral, independent_lateral_below_engage
+from openpilot.starpilot.car.hyundai.aol import physical_cancel_lateral_allowed as hkg_cancel_lateral_allowed
+from openpilot.starpilot.car.mazda.aol import physical_cancel_lateral_allowed as mazda_cancel_lateral_allowed
+from openpilot.starpilot.car.honda.aol import physical_cancel_lateral_allowed as honda_cancel_lateral_allowed
+from openpilot.starpilot.car.ford.aol import physical_cancel_lateral_allowed as ford_cancel_lateral_allowed
+from openpilot.starpilot.car.subaru.aol import sng_standstill_lateral_inhibit
+from openpilot.starpilot.car.volkswagen.aol import (lateral_output_inhibited as volkswagen_lateral_output_inhibited,
+                                                     below_engage_lateral_allowed as volkswagen_below_engage_lateral_allowed,
+                                                     physical_cancel_lateral_allowed as volkswagen_cancel_lateral_allowed)
+from openpilot.starpilot.aol.dm import lateral_event_context
+from openpilot.starpilot.car.toyota.legacy_lateral import below_engage_lateral_allowed as toyota_below_engage_lateral_allowed
+from openpilot.starpilot.car.hyundai.aol import raw_longitudinal_withdrawal
+from openpilot.starpilot.car.volkswagen.aol import lateral_immediate_disable
 from openpilot.starpilot.aol.transport_pause import AvailabilityPause, TransportPause, availability_only, cp_identity, healthy_transport
 from openpilot.starpilot.aol.source_availability import (
   ordinary_source_availability, fresh_ordinary_lag_continuation, stock_lateral_role, stock_lateral_fault_proof,
@@ -90,10 +107,28 @@ HKG_ANGLE_LIMIT_WARNING_DEG = 176.0
 HKG_ANGLE_LIMIT_WARNING_NS = 200_000_000
 
 
+_aol_frame_checks = None  # (sm, sm.frame, model inputs ok, driver monitoring ok)
+
+
+def aol_frame_checks(sm) -> tuple[bool, bool]:
+  """sm.all_checks of the model and driver monitoring inputs, once per SubMaster update: _decide_aol_axes asks twice a
+  frame and only update() changes them. A SubMaster without a frame counter (a test's) is checked every call."""
+  global _aol_frame_checks
+  frame = getattr(sm, 'frame', None)
+  cached = _aol_frame_checks
+  if frame is not None and cached is not None and cached[0] is sm and cached[1] == frame:
+    return cached[2], cached[3]
+  checks = (sm.all_checks(['modelV2', 'extrinsicsCalibration']), sm.all_checks(['driverMonitoringState']))
+  if frame is not None:
+    _aol_frame_checks = (sm, frame, *checks)
+  return checks
+
+
 class SelfdriveD:
   mazda_hooks = None  # starpilot/car/mazda/selfdrive_hooks.py, set in __init__ for a Mazda
 
   def __init__(self, CP=None):
+    preload()  # every lazily imported module now, while waiting for CarParams, not at its first use mid-drive
     self.params = Params()
 
     # Ensure the current branch is cached, otherwise the first cycle lags
@@ -103,6 +138,7 @@ class SelfdriveD:
       cloudlog.info("selfdrived is waiting for CarParams")
       self.CP = messaging.log_from_bytes(self.params.get("CarParams", block=True), car.CarParams)
       cloudlog.info("selfdrived got CarParams")
+      freeze_car_params(self.CP)  # a reader of its own bytes: nothing can write it
     else:
       self.CP = CP
 
@@ -276,7 +312,16 @@ class SelfdriveD:
       self.events.add(EventName.dashcamMode, static=True)
 
   def update_process_health(self) -> bool:
-    not_running = driving_process_failures(self.sm['managerState'].processes) - {'ui'}
+    manager_state = self.sm['managerState']
+    scanned = getattr(self, '_process_failures', None)
+    if scanned is not None and scanned[0] is manager_state and scanned[1] is driving_process_failures:
+      failures = scanned[2]
+    else:
+      failures = driving_process_failures(manager_state.processes)
+      if type(manager_state) is _DynamicStructReader:
+        # a received managerState (2 Hz) cannot change: scan each message once, not every frame
+        self._process_failures = (manager_state, driving_process_failures, failures)
+    not_running = failures - {'ui'}
     if self.sm.recv_frame['managerState'] and not_running:
       if not_running != self.not_running_prev:
         cloudlog.event("process_not_running", not_running=not_running, error=True)
@@ -880,19 +925,29 @@ class SelfdriveD:
     return CS
 
   def ford_source_deadline_supported(self):
+    cached = self.__dict__.get('_ford_source_deadline')
+    if cached is not None and cached[0] is self.CP and frozen_car_params(self.CP):
+      return cached[1]  # a pure check of the frozen CarParams, asked several times a frame: once per drive
     from opendbc.car.ford.aol import profile_word, qualified
     from opendbc.car.ford.values import CAR
-    return (qualified(self.CP, marked_only=True) and
-            self.CP.carFingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and
-            len(self.CP.safetyConfigs) == 1 and profile_word(self.CP.safetyConfigs[0].safetyParam) == 3)
+    supported = (qualified(self.CP, marked_only=True) and
+                 self.CP.carFingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and
+                 len(self.CP.safetyConfigs) == 1 and profile_word(self.CP.safetyConfigs[0].safetyParam) == 3)
+    self._ford_source_deadline = (self.CP, supported)
+    return supported
 
   def source_deadline_deferral_supported(self):
+    cached = self.__dict__.get('_source_deadline_deferral')
+    if cached is not None and cached[0] is self.CP and frozen_car_params(self.CP):
+      return cached[1]  # as ford_source_deadline_supported
     from openpilot.starpilot.car.hyundai.aol import source_deadline_supported
     from openpilot.starpilot.car.toyota.aol import qualified as qualified_toyota
     from opendbc.car.mazda.stock_aol import qualified as qualified_mazda
-    return (qualified_ioniq6(self.CP) or qualified_gm(self.CP) or source_deadline_supported(self.CP) or
-            qualified_toyota(self.CP, marked_only=True) or qualified_mazda(self.CP, marked_only=True) or
-            self.ford_source_deadline_supported())
+    supported = (qualified_ioniq6(self.CP) or qualified_gm(self.CP) or source_deadline_supported(self.CP) or
+                 qualified_toyota(self.CP, marked_only=True) or qualified_mazda(self.CP, marked_only=True) or
+                 self.ford_source_deadline_supported())
+    self._source_deadline_deferral = (self.CP, supported)
+    return supported
 
   def held_axis_override_wait(self, CS, proof, now_ns, *, fresh_successor=False):
     """Recognize an already applied override; never admit a new physical edge."""
@@ -1844,19 +1899,6 @@ class SelfdriveD:
 
 
   def _decide_aol_axes(self, CS, intent, native, *, now_ns=0, ordinary_lag=False):
-    from openpilot.starpilot.car.gm.aol import physical_cancel_lateral_allowed, stock_ascm_independent_lateral, independent_lateral_below_engage
-    from openpilot.starpilot.car.hyundai.aol import physical_cancel_lateral_allowed as hkg_cancel_lateral_allowed
-    from openpilot.starpilot.car.mazda.aol import physical_cancel_lateral_allowed as mazda_cancel_lateral_allowed
-    from openpilot.starpilot.car.honda.aol import physical_cancel_lateral_allowed as honda_cancel_lateral_allowed
-    from openpilot.starpilot.car.ford.aol import physical_cancel_lateral_allowed as ford_cancel_lateral_allowed
-    from openpilot.starpilot.car.subaru.aol import sng_standstill_lateral_inhibit
-    from openpilot.starpilot.car.volkswagen.aol import (lateral_output_inhibited as volkswagen_lateral_output_inhibited,
-                                                         below_engage_lateral_allowed as volkswagen_below_engage_lateral_allowed,
-                                                         physical_cancel_lateral_allowed as volkswagen_cancel_lateral_allowed)
-    from openpilot.starpilot.aol.dm import lateral_event_context
-    from openpilot.starpilot.car.toyota.legacy_lateral import below_engage_lateral_allowed as toyota_below_engage_lateral_allowed
-    from openpilot.starpilot.car.hyundai.aol import raw_longitudinal_withdrawal
-    from openpilot.starpilot.car.volkswagen.aol import lateral_immediate_disable
     retained_dm_lateral, lateral_events = lateral_event_context(self, CS, intent, native, now_ns, ordinary_lag)
     reverse_pause = known_reverse_pause(CS, getattr(self, 'car_state_samples', ()))
     pause_brake_mps = self.aol_settings.pause_brake_mps if self.aol_settings is not None else 0.0
@@ -1868,11 +1910,13 @@ class SelfdriveD:
         not any(event in LONGITUDINAL_ONLY_EVENTS for event in self.events.names) and
         not any(sample.seatbeltUnlatched or sample.doorOpen for sample, _ in getattr(self, 'car_state_samples', ()))),
       intent=intent, native=native, car_state=CS, initialized=self.initialized,
-      model_ready=bool(self.sm.all_checks(['modelV2', 'extrinsicsCalibration']) and
+      model_ready=bool(aol_frame_checks(self.sm)[0] and
                        self.sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.calibrated),
+      # aol_no_entry reads each exception only with its own event: the (pure) brand predicates are not asked otherwise
       no_entry=aol_no_entry(lateral_events, CS, paddle_only_cancel=self.nostalgia_paddle_cancel,
                            allow_lateral_cancel=bool(intent is not None and intent.allowedLatch and intent.optionalSetRelease
                                                      and ev6_aol_qualified(self.CP, marked_only=True)) or
+                             EventName.buttonCancel in lateral_events and (
                              physical_cancel_lateral_allowed(self.CP, CS, intent, native,
                                source_ns=getattr(self, 'aol_car_state_log_ns', 0), now_ns=now_ns) or
                              hkg_cancel_lateral_allowed(self.CP, CS, intent, native,
@@ -1894,9 +1938,10 @@ class SelfdriveD:
                              volkswagen_cancel_lateral_allowed(self.CP, CS, intent, native,
                                settings=self.aol_settings, previous=getattr(self, 'aol_axis_decision', None),
                                source_ns=getattr(self, 'aol_car_state_log_ns', 0), now_ns=now_ns,
-                               axis_session_id=getattr(self, 'aol_session_id', '')),
+                               axis_session_id=getattr(self, 'aol_session_id', ''))),
                            cruise_main_required=getattr(self, 'aol_cruise_main_required', True),
-                           allow_below_engage_speed=bool((is_volt_ascm_longitudinal(self.CP) or
+                           allow_below_engage_speed=EventName.belowEngageSpeed in lateral_events and (
+                             bool((is_volt_ascm_longitudinal(self.CP) or
                                                         stock_ascm_independent_lateral(self.CP) or
                                                         independent_lateral_below_engage(self.CP, intent,
                                                           enabled=self.enabled, active=self.active)) and
@@ -1904,9 +1949,9 @@ class SelfdriveD:
                              toyota_below_engage_lateral_allowed(self.CP, CS, intent, native,
                                source_ns=getattr(self, 'aol_car_state_log_ns', 0), now_ns=now_ns,
                                axis_session_id=getattr(self, 'aol_session_id', '')) or
-                             volkswagen_below_engage_lateral_allowed(self.CP, CS, intent)),
+                             volkswagen_below_engage_lateral_allowed(self.CP, CS, intent))),
       immediate_disable=lateral_immediate_disable(self.CP, CS, intent, self.events.to_msg()),
-      dm_lockout=bool(not self.sm.all_checks(['driverMonitoringState']) or
+      dm_lockout=bool(not aol_frame_checks(self.sm)[1] or
                       not retained_dm_lateral and (self.sm['driverMonitoringState'].lockout or
                         self.sm['driverMonitoringState'].alwaysOnLockout or
                         self.sm['driverMonitoringState'].alertLevel == AlertLevel.three)),

@@ -3,6 +3,7 @@
 from functools import lru_cache
 
 from capnp.lib.capnp import _DynamicStructBuilder, _DynamicStructReader
+from opendbc.car.frozen_params import frozen_bytes
 from opendbc.car.structs import CarParams
 
 from openpilot.starpilot.aol.policy import AolVehiclePolicy
@@ -35,6 +36,10 @@ def _policy_for_uncached(CP) -> AolVehiclePolicy:
 
 
 def _car_params_bytes(CP) -> bytes | None:
+  # The process's frozen CarParams (opendbc/car/frozen_params.py) was serialized once when it was frozen.
+  key = frozen_bytes(CP)
+  if key is not None:
+    return key if len(key) <= _POLICY_CACHE_MAX_BYTES else None
   # Unknown ducktypes keep the original dispatch behavior without serialization.
   cp_type = type(CP)
   if cp_type is not _DynamicStructBuilder and cp_type is not _DynamicStructReader:

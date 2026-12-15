@@ -12,7 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, frozen_params, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.mazda.interface import CarInterface
@@ -221,6 +221,11 @@ class TestCardRealCar(unittest.TestCase):
     cp.openpilotLongitudinalControl = True
     self.ci = CarInterface(cp)
     card = Car(CI=self.ci, RI=RadarInterfaceBase(cp))
+    # what card's first step does (opendbc/car/frozen_params.py): from here on nothing may write its CarParams
+    self.assertFalse(frozen_params.frozen(card.CP))
+    card_module.guard_car_params(card)
+    self.assertTrue(frozen_params.frozen(card.CP))
+    self.addCleanup(lambda: self.assertTrue(frozen_params.unchanged(card.CP), 'CarParams written after card froze it'))
     self.cs = structs.CarState(canValid=True, vEgo=5.0)
     self.enterContext(patch.object(card_module.messaging, 'drain_sock_raw', Mock(return_value=[b'frames'])))
     self.enterContext(patch.object(card_module, 'can_capnp_to_list', Mock(return_value=[(1, [])])))

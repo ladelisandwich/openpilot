@@ -122,6 +122,9 @@ RULES: tuple[Rule, ...] = (
        MAZDA_FAST + ('safety-mazda', 'aol-mazda', 'lateral-ti', 'starpilot-lateral', 'ui-mazda'),
        note='the flag enum and constants: every Mazda consumer'),
   Rule(('opendbc_repo/opendbc/car/mazda/stock_aol.py',), MAZDA_FAST + ('aol-mazda',)),
+  Rule(('opendbc_repo/opendbc/car/config_cache.py', 'opendbc_repo/opendbc/car/frozen_params.py'), MAZDA_FAST + ('aol-mazda',),
+       note="the CarParams card and selfdrived freeze (starpilot/aol/preload.py): every brand's memoized CarParams " +
+            'predicates read it; test_frozen_params.py compares them with the unwrapped functions'),
   Rule(('opendbc_repo/opendbc/car/mazda/torque_interceptor.py',), MAZDA_FAST + ('lateral-ti', 'starpilot-lateral', 'card'),
        note='configured() is the one "Mazda with a Torque Interceptor" rule: carcontroller, ti_startup, model_smoothing, ' +
             'mazda_ti_shaping and steer_limit all call it'),
@@ -155,6 +158,8 @@ RULES: tuple[Rule, ...] = (
   Rule(('openpilot/starpilot/car/mazda/selfdrive_hooks.py',), ('selfdrived',)),
   Rule(('openpilot/starpilot/car/mazda/dashboard.py',), ('opendbc-mazda',)),
   Rule(('openpilot/starpilot/car/mazda/aol.py',), ('aol-mazda', 'opendbc-mazda')),
+  Rule(('openpilot/starpilot/aol/*.py',), ('aol-mazda', 'starpilot-mazda', 'selfdrived', 'card'),
+       note='Dom AOL runtime: run the full openpilot/starpilot/aol/tests once'),
   Rule(('openpilot/selfdrive/car/card.py',), ('card', 'starpilot-mazda', 'aol-mazda')),
   Rule(('openpilot/selfdrive/car/cruise.py',), ('cruise', 'starpilot-mazda')),
   Rule(('openpilot/selfdrive/controls/controlsd.py',), ('lateral-ti', 'starpilot-mazda'),

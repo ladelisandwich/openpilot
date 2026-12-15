@@ -2,6 +2,7 @@
 from functools import lru_cache, wraps
 
 from capnp.lib.capnp import _DynamicStructBuilder, _DynamicStructReader
+from opendbc.car.frozen_params import frozen_bytes
 from opendbc.car.structs import CarParams
 
 
@@ -14,6 +15,13 @@ def cached_config(check):
 
   @wraps(check)
   def cached(cp, *args, **kwargs):
+    # The process's frozen CarParams (frozen_params) was serialized once when it was frozen.
+    key = frozen_bytes(cp)
+    if key is not None and len(key) <= 64 * 1024:
+      try:
+        return from_bytes(key, args, tuple(sorted(kwargs.items())))
+      except Exception:
+        return check(cp, *args, **kwargs)
     cp_type = type(cp)
     if cp_type is _DynamicStructBuilder or cp_type is _DynamicStructReader:
       try:

@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from capnp.lib.capnp import _DynamicStructReader
 from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.selfdrive.car.cruise import CRUISE_LONG_PRESS
@@ -95,6 +96,8 @@ PROCESS_FAULT_MAX_AGE_NS = 1_500_000_000
 
 
 class AolProcessFaultContext:
+  _appended = None  # (the managerState message behind history[-1], the scan that read it)
+
   def __init__(self):
     self.history = deque(maxlen=4)
 
@@ -105,13 +108,19 @@ class AolProcessFaultContext:
             0 < stamp <= now_ns and now_ns - stamp <= PROCESS_FAULT_MAX_AGE_NS):
       self.history.clear()
       return
-    processes = sm['managerState'].processes
+    message = sm['managerState']
+    appended = self._appended
+    if (self.history and self.history[-1][0] == stamp and appended is not None and appended[0] is message and
+        appended[1] is driving_process_failures):
+      return  # the newest entry holds this received message (2 Hz), which cannot change: a rescan would add nothing
+    processes = message.processes
     ui_requested = any(p.name == 'ui' and p.shouldBeRunning for p in processes)
     if not ui_requested or (self.history and stamp < self.history[-1][0]):
       self.history.clear()
       return
     if not self.history or stamp > self.history[-1][0]:
       self.history.append((stamp, frozenset(driving_process_failures(processes))))
+      self._appended = (message, driving_process_failures) if type(message) is _DynamicStructReader else None
 
   def temporary_ui_failure(self, event_ns: int, now_ns: int) -> bool:
     if not self.history or not 0 < event_ns <= now_ns:
