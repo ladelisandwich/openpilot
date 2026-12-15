@@ -186,7 +186,7 @@ class AolCues:
     elif not busy:
       self.due = None
       return [*alerts, _cue(AOL_ON_ALERT, "Steering Assist On", "", AOL_ON_SECONDS) if kind == AOL_ON_ALERT else
-              _cue(AOL_OFF_ALERT, "Steering Assist Off", "Cycle MAIN or press SET to resume", AOL_OFF_SECONDS)]
+              _cue(AOL_OFF_ALERT, "Steering Assist Off", "Cycle MAIN while moving, or press SET", AOL_OFF_SECONDS)]
     return alerts
 
 

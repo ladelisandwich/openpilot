@@ -269,7 +269,7 @@ def test_off_cue_only_on_an_unexplained_drop_with_main_on():
     return c, alert
   c, alert = dropped()
   assert c.cues == ['Steering Assist Off']
-  assert (alert.alert_text_2, alert.alert_size, alert.priority) == ('Cycle MAIN or press SET to resume', AlertSize.mid, Priority.LOW)
+  assert (alert.alert_text_2, alert.alert_size, alert.priority) == ('Cycle MAIN while moving, or press SET', AlertSize.mid, Priority.LOW)
   assert dropped(main=False)[0].cues == []                                   # MAIN off: the driver's own action
   assert dropped(enabled=True)[0].cues == []                                 # engaged: the state machine speaks
   assert dropped(events=[EventName.controlsMismatch])[0].cues == []          # immediate disable has its own alert

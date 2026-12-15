@@ -128,8 +128,9 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). 
 - **Cues** (`starpilot/car/mazda/selfdrive_hooks.py` `AolCues`, one guarded call in `selfdrived.update_alerts`). "Steering
   Assist On" (small, prompt, 1.5 s) the first time lateral becomes active after an arm made while disengaged (the startup
   arm, a MAIN press; also one made while it cannot steer yet, e.g. a TI fault, which chimes once steering starts);
-  engagement arms and pull-aways are silent. "Steering Assist Off / Cycle MAIN or press SET to resume" (mid, prompt, 2 s:
-  the shell draws a second line only for mid) when the latch drops while disengaged with MAIN on, in D with valid CAN,
+  engagement arms and pull-aways are silent. "Steering Assist Off / Cycle MAIN while moving, or press SET" (mid, prompt,
+  2 s: the shell draws a second line only for mid; "while moving" because a MAIN cycle at a standstill cannot arm this
+  car, see above) when the latch drops while disengaged with MAIN on, in D with valid CAN,
   lateral active within 2 s (a gate pause that began while steering counts, so a refusal at the pull-away after a stop
   cues), no immediate or soft-disable event (they show their own alert) and no MAIN/LKAS press. Switching the car off in P
   never cues. Both are LOW-priority ad-hoc alerts (no EventName, no schema change); a cue waits up to 3 s while any other
