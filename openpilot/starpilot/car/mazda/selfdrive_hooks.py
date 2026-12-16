@@ -15,7 +15,8 @@ selfdrived builds it once (make_selfdrive_hooks, None for every other brand) and
 MazdaHornBookmark is read once, at construction, as before.
 """
 from opendbc.car import structs
-from opendbc.car.mazda.stock_aol import TI_RE_LAT_ONLY_PAUSE_MPS, TI_RE_LAT_ONLY_RESUME_MPS, ti_re_qualified
+from opendbc.car.mazda.stock_aol import (TI_RE_LAT_ONLY_PAUSE_MPS, TI_RE_LAT_ONLY_RESUME_MPS, ti_re_lateral_only_resumes,
+                                         ti_re_qualified)
 from openpilot.cereal import log
 from openpilot.selfdrive.selfdrived.events import ET, Alert, AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
 from openpilot.starpilot.car.mazda.hybrid_buttons import HornBookmarks, mazda_hybrid_buttons_active, planner_experimental
@@ -94,14 +95,17 @@ class MazdaSelfdrive:
 class LateralOnlyGate:
   """Lateral-only output (always-on lateral, openpilot not engaged): paused after a stop, below
   TI_RE_LAT_ONLY_PAUSE_MPS, outside D or with a door open or the driver's belt unlatched; resumed by itself at
-  TI_RE_LAT_ONLY_RESUME_MPS in D, with no gesture and no cue. The hysteresis keeps it from chattering between the two.
-  Output only: card keeps the latch below the resume speed (stock_aol.temporary_restriction).
+  TI_RE_LAT_ONLY_RESUME_MPS in D once the wheel is near straight and the driver's hands are relaxed
+  (stock_aol.ti_re_lateral_only_resumes: not in the middle of the turn out of a stop), with no gesture and no cue. The
+  hysteresis keeps it from chattering between the two speeds. Output only: card keeps the latch meanwhile (below the
+  resume speed stock_aol.temporary_restriction, past it its copy of this pause, stock_aol.TiReLateralOnlyHold).
 
   An arm the driver makes while the gate holds output back and the car rolls (a MAIN press: the latch rising while not
-  engaged, in D, moving, door shut, belt latched) lifts the pause until the car reaches TI_RE_LAT_ONLY_RESUME_MPS or
-  stops: the panda's MAIN grant lapses unless a lateral request follows within 300 ms (mazda_stock_aol.h), so a gated
-  arm would only be refused at the resume speed. At a standstill nothing lifts (the panda grants output only while
-  moving, and a fresh arm it refuses there is reset by card either way)."""
+  engaged and the cruise not engaged, in D, moving, door shut, belt latched) lifts the pause until the car reaches
+  TI_RE_LAT_ONLY_RESUME_MPS or stops: the panda's MAIN grant lapses unless a lateral request follows within 300 ms
+  (mazda_stock_aol.h), so a gated arm would be refused. Past the resume speed (a pause held for the wheel) a MAIN press
+  resumes at once: the driver asked for it. At a standstill nothing lifts (the panda grants output only while moving,
+  and a fresh arm it refuses there is reset by card either way)."""
   def __init__(self):
     self.paused = True
     self.lifted = False
@@ -116,10 +120,11 @@ class LateralOnlyGate:
       self.lifted = False
     if CS.standstill or not drive or CS.doorOpen or CS.seatbeltUnlatched:
       self.paused, self.lifted = True, False
-    elif rose and self.paused and not active:
+    elif rose and self.paused and not active and not CS.cruiseState.enabled:  # a MAIN press, never an engagement's arm
       self.paused, self.lifted = False, True
     elif CS.vEgo >= TI_RE_LAT_ONLY_RESUME_MPS:
-      self.paused, self.lifted = False, False
+      if not self.paused or ti_re_lateral_only_resumes(CS):
+        self.paused, self.lifted = False, False
     elif CS.vEgo < TI_RE_LAT_ONLY_PAUSE_MPS and not self.lifted:
       self.paused = True
     return self.paused and not active

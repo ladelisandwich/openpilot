@@ -45,6 +45,43 @@ def stock_qualified(cp, *, marked_only=False):
 # meanwhile (temporary_restriction): the panda still blocks output.
 TI_RE_LAT_ONLY_RESUME_MPS = 3.0  # about 7 mph
 TI_RE_LAT_ONLY_PAUSE_MPS = 2.0   # about 4.5 mph; once steering, it continues down to this
+# It comes back only with the wheel near straight and the driver's hands relaxed (ti_re_lateral_only_resumes). At 3 m/s
+# a pull-away is usually still the turn out of the stop: in the December drives the wheel was at a median 144 deg at the
+# 65 resumes (44 above 45 deg), and lateral-only in turns of 60 deg or more at 2.5-6 m/s averaged 561 counts, 63 of 73
+# frames pushing into the turn, then overshot past centre against the driver at the exit (route 40, 19:29:01-04). Waiting
+# for both took a median 3.6 s more (p90 5.9 s, at most 12 s, never past the next stop), then about 11 mph.
+TI_RE_LAT_ONLY_RESUME_MAX_ANGLE_DEG = 45.
+TI_RE_LAT_ONLY_RESUME_MAX_DRIVER_TORQUE = 8  # TI units: the lateral-only driver allowance (values.py); resting hands 3-4
+
+
+def ti_re_lateral_only_resumes(state) -> bool:
+  """Lateral-only output paused after a stop comes back by itself (LateralOnlyGate, TiReLateralOnlyHold)."""
+  return bool(state.vEgo >= TI_RE_LAT_ONLY_RESUME_MPS and
+              abs(state.steeringAngleDeg) <= TI_RE_LAT_ONLY_RESUME_MAX_ANGLE_DEG and
+              abs(state.steeringTorque) <= TI_RE_LAT_ONLY_RESUME_MAX_DRIVER_TORQUE)
+
+
+class TiReLateralOnlyHold:
+  """Card's copy of selfdrived's lateral-only pause (selfdrive_hooks.LateralOnlyGate), from the same car state: True from
+  a stop, a speed below TI_RE_LAT_ONLY_PAUSE_MPS, a gear other than D or a door or belt, until ti_re_lateral_only_resumes.
+
+  While selfdrived holds the output back it requests no lateral, so the panda grants none, and card would drop the latch
+  400 ms later as a missing grant (native_observation) once the car is past TI_RE_LAT_ONLY_RESUME_MPS, where
+  temporary_restriction ends but the pause now goes on until the wheel is straight. Card counts no missing grant while
+  this holds (card.py, the restricted argument of the Mazda native observation; pandad's retain-arm heartbeat keeps the
+  panda's token meanwhile). A refusal of a request (native_latch_rejected) still drops the latch as before. The gate's
+  MAIN-press lift is not copied: it applies below the resume speed, where temporary_restriction holds anyway, and past it
+  this copy only holds longer than the gate (card retains the latch, the panda still decides the output)."""
+  def __init__(self):
+    self.paused = True
+
+  def update(self, state) -> bool:
+    if (state.standstill or state.gearShifter != structs.CarState.GearShifter.drive or state.doorOpen or
+        state.seatbeltUnlatched or state.vEgo < TI_RE_LAT_ONLY_PAUSE_MPS):
+      self.paused = True
+    elif ti_re_lateral_only_resumes(state):
+      self.paused = False
+    return self.paused
 
 
 def temporary_restriction(cp, state):

@@ -131,8 +131,9 @@ class Card:
       change(sm, 'onroadEvents', add_fault)
     latched = self.intent.allowed_latch
     self.intent.observe_startup_readiness(sm, cs.as_reader(), native=native, panda_ready=True, now_ns=self.now, producer=PRODUCER)
-    self.pending_since, _, reset = native_observation(native, latched=latched, panda_ready=True,
-                                                      restricted=temporary_restriction(self.cp, cs.as_reader()),
+    # as card.py: the restriction, or selfdrived holding lateral-only output after a stop (the intent's copy of the gate)
+    restricted = temporary_restriction(self.cp, cs.as_reader()) or self.intent.lateral_only_held
+    self.pending_since, _, reset = native_observation(native, latched=latched, panda_ready=True, restricted=restricted,
                                                       now_ns=self.now, pending_since_ns=self.pending_since)
     rejected = reset or native_latch_rejected(self.cp, native, state=cs.as_reader())
     rejection_ns = self.now if reset else int(native.observedMonoTime) if rejected else 0

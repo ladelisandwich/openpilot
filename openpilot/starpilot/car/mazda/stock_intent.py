@@ -1,5 +1,5 @@
 from opendbc.car import structs
-from opendbc.car.mazda.stock_aol import qualified, ti_re_qualified
+from opendbc.car.mazda.stock_aol import TiReLateralOnlyHold, qualified, ti_re_qualified
 from openpilot.selfdrive.car.cruise import CRUISE_LONG_PRESS
 from openpilot.starpilot.aol.intent import AolCardIntent, AOL_TOGGLE, ButtonType
 
@@ -55,6 +55,10 @@ class MazdaStockCardIntent(AolCardIntent):
     self.startup_latched = False
     self.startup_closed = False
     self.startup_clear_count = 0  # latch_clear_count after the previous update: a drop recorded since then has a reason
+    # TI_RE: selfdrived holds lateral-only output after a stop until the wheel is straight, requesting no lateral; card
+    # reads lateral_only_held and counts no missing grant meanwhile (stock_aol.TiReLateralOnlyHold, card.py)
+    self.lateral_only_hold = TiReLateralOnlyHold()
+    self.lateral_only_held = False
 
   def observe_startup_readiness(self, sm, CS, *, native, panda_ready, now_ns, producer):
     from openpilot.starpilot.aol.intent import disarming_fault
@@ -204,6 +208,10 @@ class MazdaStockCardIntent(AolCardIntent):
     if ti_re:
       self._ti_re_startup(state, healthy=healthy, available=available, now_ns=kwargs.get('now_ns', 0),
                           fault_active=kwargs.get('fault_active'))
+    # the same car state selfdrived's LateralOnlyGate sees; engaged steering is not held (the CarParams check is memoized
+    # for card's frozen CarParams, opendbc/car/frozen_params.py)
+    self.lateral_only_held = bool(_ti_re(self.cp) and self.lateral_only_hold.update(state) and
+                                  not kwargs.get('standard_enabled'))
     if self.cancel_held:
       self.cancel_ticks += 1
       if self.cancel_ticks == CRUISE_LONG_PRESS:

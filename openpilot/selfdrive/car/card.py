@@ -777,6 +777,8 @@ class Car:
           restricted=(getattr(self.aol_transport_feedback, 'ordinary_warning_qualified', False) or
             ford_initial_wait and not self.sm['aolAxisState'].desiredLateral or
             restrict(self.CP, CS) or
+            # Mazda TI + radar emulation: selfdrived holding lateral-only output after a stop (stock_aol.TiReLateralOnlyHold)
+            mazda_aol and getattr(self.aol_card_intent, 'lateral_only_held', False) or
             ((angle_aol or ford_aol or mazda_aol or preap_aol or rivian_aol) and self.aol_card_intent.pause_lateral) or
             (angle_aol and CS.brakePressed and (not CS.standstill) and (CS.vEgo < self.aol_settings.pause_brake_mps)) or
             ford_brake_pause_active(self.CP, CS, self.aol_settings) or
