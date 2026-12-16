@@ -178,7 +178,7 @@ def test_ti_re_arm_needs_one_second_steady_at_4_5_mps():
     card.run(driving(), 0.9)
     card.step(driving(), **interrupt)
     assert not card.run(driving(), 0.99) and card.run(driving(), 0.03)
-  for cs in (driving(steeringTorque=16), driving(4.4), driving(steerFaultTemporary=True)):
+  for cs in (driving(steeringTorque=16), driving(4.4), driving(steerFaultTemporary=True), driving(steeringAngleDeg=-46.)):
     card = Card()
     card.run(driving(), 0.9)
     card.step(cs)
@@ -196,8 +196,20 @@ def test_ti_re_hands_guiding_the_wheel_do_not_hold_off_the_arm():
 @pytest.mark.parametrize('pedal', ('brakePressed', 'gasPressed'))
 def test_ti_re_waits_for_the_pedal_to_be_released(pedal):
   card = Card()
-  assert not card.run(driving(**{pedal: True}), 5.0) and card.intent.startup_main_pending
+  # never armed while the pedal is held: the harness's refused grant would clear such an arm 400 ms later, so the latch
+  # alone cannot show it
+  assert not card.run(driving(**{pedal: True}), 5.0) and card.arms == [] and card.intent.startup_main_pending
   assert card.step(driving())  # dwell long done: arms at the first sample with no pedal, as the panda grants then
+  assert len(card.arms) == 1
+
+
+@pytest.mark.parametrize('angle', (100., -100., 46.))
+def test_ti_re_never_arms_in_a_turn(angle):
+  # route 3f 12-10 18:44:57: the first steady second at 5 m/s came with the wheel at +101 deg
+  card = Card()
+  assert not card.run(driving(5.0, steeringAngleDeg=angle), 5.0) and card.arms == [] and card.intent.startup_main_pending
+  card.run(driving(5.0, steeringAngleDeg=45.), 1.0)
+  assert card.step(driving(5.0, steeringAngleDeg=45.)) and len(card.arms) == 1
 
 
 @pytest.mark.parametrize('gear', ('reverse', 'park', 'neutral'))

@@ -16,6 +16,11 @@ TI_RE_STARTUP_RETRY_GAP_NS = 2_000_000_000   # between two startup arms
 # CarControllerParams.STEER_DRIVER_ALLOWANCE). Not steeringPressed: the TI's 6-count threshold is crossed by hands just
 # guiding the wheel, which read 8-16 counts in town (true in 85 % of the frames at the arm speed in 45--0, 79 % in 41--0).
 TI_RE_STARTUP_MAX_DRIVER_TORQUE = 15
+# Nor in the middle of a turn: the arm starts lateral-only steering (and its "Steering Assist On" chime), and the TI
+# then ramps toward up to 700 counts while the driver turns. In the December drives the first steady 1 s at 10 mph came
+# with the wheel at +101 deg (route 3f, 18:44:57), +33 and -30 deg (40, 49, then 65-72 deg within 3 s); with this
+# limit 13 of 15 drives arm at the same moment, the other two 2.2 s and 0.7 s later (a real-world judge's scan).
+TI_RE_STARTUP_MAX_STEER_ANGLE_DEG = 45.
 
 
 def _ti_re(cp) -> bool:
@@ -240,7 +245,8 @@ class MazdaStockCardIntent(AolCardIntent):
       return
     steady = bool(self.startup_native_ready and not fault_active and not self._fault_inhibit and now_ns > 0 and
                   state.gearShifter == structs.CarState.GearShifter.drive and state.vEgo >= TI_RE_STARTUP_MIN_MPS and
-                  abs(state.steeringTorque) <= TI_RE_STARTUP_MAX_DRIVER_TORQUE and not state.steerFaultTemporary and
+                  abs(state.steeringTorque) <= TI_RE_STARTUP_MAX_DRIVER_TORQUE and
+                  abs(state.steeringAngleDeg) <= TI_RE_STARTUP_MAX_STEER_ANGLE_DEG and not state.steerFaultTemporary and
                   not self.cancel_held)
     if not steady:
       self.startup_main_source_ns = 0
