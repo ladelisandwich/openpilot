@@ -171,6 +171,15 @@ the merged packages measured 1.81x). The lift of the low-speed pause needs the c
 - The emulation changes (R9-R11, R16b, the TI fault log) gate on `ti_re_qualified(CP)` without `marked_only`, so they stay
   on with Always On Lateral turned off (intended: the surge does not depend on AOL).
 - The MRCC-master CANCEL path (O7) still collides with the car's own button frames at random (owner's decision).
+- If the panda drops controls_allowed for a cause the car controller cannot see (`pcm_cruise.PandaControls`), the
+  KEEPALIVE frames (CRZ_ACTIVE 1) are refused for up to 1.8 s after a disengage, or while engaged and not commanding: the
+  PCM then gets no CRZ_CTRL (a likely cruise fault or drop; the synchronized CANCEL still runs from 0.2 s). On the first
+  drives, look for refused CRZ frames and PCM cruise faults.
+- Bisecting: cef99215f (R3) alone fails Dom's `test_full_engagement[<lambda>4]`; f31fbdba0, three commits later, fixes it.
+- Rolling turns: lateral-only stays on through any turn taken above 2.0 m/s (about 60 sharp turns an hour of not-engaged
+  town driving in the December drives, `logs/tools/final-realworld/turns_live.txt`). The TI follows into the turn up to
+  700 counts and can push past centre at the exit (route 40 19:29:01-04); it backs off only against more than 8 units
+  (20 leave at most 320 counts, 28 none). An angle-based pause at low speed is a candidate for a later build.
 - TI faults above 45 km/h are only logged (`mazdaTiFault`), not shown. The lag drops (41--8, 49--15; O4 not done) now
   give an Off cue instead of silence.
 
@@ -185,6 +194,9 @@ the merged packages measured 1.81x). The lift of the low-speed pause needs the c
 - Empty lot under emulation: a light gas press from a stop shows no surge and the release is smooth. An MRCC long press
   above 19 mph while emulating completes with MAIN still on. No `mazdaEmulationCruiseDropFailed` in the logs.
 - Switch off in P: no "CAN Bus Disconnected" for the tail.
+- Under emulation, after a TAKE CONTROL at speed the build cancels the cruise itself within about 0.2-0.3 s. Do not press
+  CANCEL then: with the cruise already off it switches MAIN off and ends lateral with no cue. Brake or take the wheel;
+  press MAIN while moving to get steering back.
 - procLog: card at most about 55 %, selfdrived about 50 %, athenad under 2 %; `cpu_freq_state` events in the rlog.
 
 **Owner actions** (not code): after installing, if the device stays offroad, press Acknowledge Excessive Actuation on
@@ -237,7 +249,12 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). 
 - **MAIN pressed while rolling below 3 m/s** lifts the pause until the car reaches 3 m/s or stops: the panda's MAIN grant
   lapses unless a lateral request follows within 300 ms (`mazda_stock_aol.h`), so a gated press would be refused at 3 m/s.
   A MAIN press while the resume waits for the wheel above 3 m/s resumes at once (the driver asked). Only with the cruise
-  not engaged: an engagement's own arm never lifts the pause.
+  not engaged: an engagement's own arm never lifts the pause. Any rise of the latch while disengaged counts, so the
+  startup arm and its retries lift it too: output starts at the arm with the hands at up to 15 units, not 8 (benign: the
+  arm already needs 4.5 m/s and the wheel within 45 deg). Card's `TiReLateralOnlyHold` has no lift: with no grant and the
+  hands above 8 it keeps the latch without retrying until they relax (`logs/tools/final-safety/tests/test_fsafety_arm_gate.py`).
+  The lift has no wheel or hand condition below 3 m/s either: a MAIN press while creeping with the wheel turned can bring
+  lateral-only torque at creep speed.
   **MAIN pressed at a standstill does not arm** on this car, before this build either: the panda grants output only while
   moving, and card resets a fresh arm the panda refuses (`logs/tools/build-arming/standstill_arm_probe.py`). With the gate
   the arm is held and refused at 3 m/s instead. Cycle MAIN while moving.
@@ -369,6 +386,11 @@ the CPU package on 6 segments, 68,307 frames; the integration's own CPU commit o
   config_cache / the AOL policy cache use its bytes; any other CarParams (a test's builder, a copy) runs the original code.
   Rules for later merges: never write card's CarParams outside `__init__` (`test_frozen_params.py` checks card.py by AST;
   with `FROZEN_PARAMS_VERIFY=1` any use after a write raises), and only pure functions of CarParams go in `STATIC`.
+  `intent_companion.restricted_by` returns the stored intent itself when the newer sample restricts nothing (it was a
+  `dataclasses.replace` copy), and `selfdrived._expire_axis_source` compares intents by identity
+  (`aol_publication_retained_intent is intent`): only an expired-source step that re-accepts the same sample can see a
+  different result (same values, output withdrawn either way). Keep both in mind when merging Dom's intent code, as well
+  as keeping SafetyState and PandaSlot frozen and the received pandaStates immutable (the integration's memos).
 - **No first-use import mid-drive** (P4). `preload()` imports the target of every function-local import of card,
   selfdrived, controlsd and the AOL modules at process start: the first CANCEL of a drive imported a Hyundai module in
   selfdrived (39.5 ms at 40--48 19:37:57.969, the Controls Mismatch; 26.9 ms at 41--6), card's first control step FLM
@@ -385,6 +407,10 @@ the CPU package on 6 segments, 68,307 frames; the integration's own CPU commit o
   `logs/tools/integrate/rank_final_*.txt`): card 1.49 / 1.50 (9ecb1b6fd 2.00 / 1.99), selfdrived 1.63 / 1.64 (2.13 / 2.14).
   The CPU package alone measured card 1.47 / 1.48 and selfdrived 1.70 / 1.71 this way; the four packages merged before the
   integration's CPU commit 1.73-1.81. The spec's limits were card <= 1.6 and selfdrived <= 1.7 after integration.
+  Those two segments are engaged. In lateral-only windows (41--6, 45--2), now the common state, card measured 1.57-1.59
+  (9ecb1b6fd 2.08-2.10) and selfdrived 1.85 (2.36-2.38); idle with MAIN on (41--12) 1.56 / 1.74
+  (`logs/tools/final-realworld/rank_summary.txt`). The per-frame saving (25-30 %) holds in every state; selfdrived's
+  lateral-only path is the next CPU target (check procLog in lateral-only stretches on a drive).
 - **Settings once a second** (O11): card's and selfdrived's params threads read the AOL settings (about 20 param files)
   at 1 Hz instead of 10 Hz, so a changed AOL setting is in effect within 1 s (was 0.1 s).
 - **athenad and the uploader** (R8). The backend accepts this device's websocket and drops it 0.1 s later (or
