@@ -11,7 +11,10 @@ On this car CANCEL with the cruise already off switches MAIN off (7 of 7 driver 
 later; route 00000040 seg 48 at 19:38:05.44), which ends always-on lateral. So a CANCEL is only sent:
 - while PEDALS shows the cruise engaged, with PEDALS and the car frame both current and CAN valid;
 - never while the brake is pressed or within LOCKOUT of it (the brake drops the cruise by itself);
-- never on top of a button the driver is pressing in that frame;
+- never on top of a button the driver is pressing in that frame, and not within LOCKOUT of any car frame that carried
+  one: the driver's own CANCEL drops the cruise by itself, and a PCM that takes 100 ms or more to show that on PEDALS
+  would otherwise get openpilot's press in the next car frame, on a cruise already dropping (route 00000041 seg 8,
+  06:34:56.020: the driver's CANCEL frame, PEDALS showed the drop 50 ms later);
 - at most once per car frame, and not again within LOCKOUT of the last press. The PCM shows an accepted CANCEL on PEDALS
   10-51 ms later (driver presses, n=5) and showed openpilot's lone accepted press 130 ms later (20:10:04.008), so the
   next press is only considered once the result of the last one is visible.
@@ -29,19 +32,22 @@ class CruiseButtonSync:
     self.last_press_ns: int | None = None
     self.brake_ns: int | None = None
     self.pressed_frame_ns: int | None = None   # CAN timestamp of the car frame the last press followed
+    self.driver_ns: int | None = None          # the last cycle that received a car frame carrying a driver button
 
   def update(self, CS, now_ns: int, want_cancel: bool) -> bool:
     """Called every control cycle. True: send one CANCEL frame now, with CS.crz_btns_counter (create_button_cmd adds 1)."""
     out = CS.out
     if out.brakePressed:
       self.brake_ns = now_ns
+    if CS.crz_btns_fresh and CS.crz_btns_pressed:
+      self.driver_ns = now_ns
     if not want_cancel or not CS.crz_btns_fresh or CS.crz_btns_ns == self.pressed_frame_ns:
       return False
     if not out.cruiseState.enabled or out.brakePressed or not out.canValid or CS.crz_btns_pressed:
       return False
     if CS.crz_btns_age_ns > MAX_AGE_NS or CS.pedals_age_ns > MAX_AGE_NS:
       return False
-    for t in (self.brake_ns, self.last_press_ns):
+    for t in (self.brake_ns, self.last_press_ns, self.driver_ns):
       if t is not None and now_ns - t < LOCKOUT_NS:
         return False
     self.last_press_ns = now_ns

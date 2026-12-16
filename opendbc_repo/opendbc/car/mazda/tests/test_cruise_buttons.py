@@ -3,10 +3,11 @@ CarState and CarController on a simulated bus (emulation_bus), for every path th
 car's cruise under radar emulation (pcm_cruise.py), MrccSwitch in both its stages, and cancel_stuck_mrcc. A CANCEL only
 because openpilot is disengaged under the stock radar keeps its frame % 10 timing."""
 import random
+from types import SimpleNamespace as NS
 
 import pytest
 
-from opendbc.car.mazda.buttons import LOCKOUT_NS, MAX_AGE_NS
+from opendbc.car.mazda.buttons import LOCKOUT_NS, MAX_AGE_NS, CruiseButtonSync
 from opendbc.car.mazda.hybrid import RadarMaster
 from opendbc.car.mazda.tests.emulation_bus import MS, Car, Control, World, ti_re_cp
 
@@ -89,6 +90,69 @@ def test_never_on_top_of_the_drivers_button(button):
   start = car.n
   car.step(World(button=button), OFF, 100)
   assert not car.cancel_cycles(start)
+
+
+def drop_with_drivers_cancel(phase_ms: int, pcm_ms: int, wait_cycles: int) -> tuple[Car, int, int]:
+  """openpilot let go at speed and presses (pcm_cruise.py); wait_cycles after its first press the driver's CANCEL rides on
+  one car frame, and the PCM shows the drop on PEDALS pcm_ms after that frame. Returns (car, driver cycle, drop cycle)."""
+  car = Car(btns_phase_ms=phase_ms)
+  car.step(World(), Control(), 50)
+  start = car.n
+  while not car.cancel_cycles(start) and car.n - start < 60:
+    car.step(World(), OFF)
+  first = car.cancel_cycles(start)
+  assert first
+  while car.n < first[0] + wait_cycles:
+    car.step(World(), OFF)
+  while True:                                       # the driver holds CANCEL until one car frame has carried it
+    car.step(World(button="CAN_OFF"), OFF)
+    if car.out[-1]["btns"]:
+      break
+  driver = car.n - 1
+  while car.n < driver + pcm_ms // 10:
+    car.step(World(), OFF)
+  drop = car.n
+  car.step(World(cruise=False), OFF, 30)
+  return car, driver, drop
+
+
+@pytest.mark.parametrize("phase_ms", range(0, 100, 9))
+@pytest.mark.parametrize("pcm_ms", (50, 100, 119))
+@pytest.mark.parametrize("wait_cycles", (20, 50))
+def test_no_press_between_the_drivers_cancel_and_a_slow_drop(phase_ms, pcm_ms, wait_cycles):
+  """A CANCEL landing on a cruise that is already dropping switches MAIN off (always-on lateral ends). The driver's CANCEL
+  at 41--8 06:34:56.020 showed on PEDALS 50 ms later; before LOCKOUT_NS applied after the driver's button frame, a PCM
+  taking 100 ms or more got openpilot's press in the very next car frame (a safety judge's adversarial case)."""
+  car, driver, drop = drop_with_drivers_cancel(phase_ms, pcm_ms, wait_cycles)
+  late = [i for i in car.cancel_cycles(driver) if i <= drop + 2]
+  assert not late, f"openpilot CANCEL at cycles {late}: driver's CANCEL frame at {driver}, PEDALS shows the drop at {drop}"
+  assert car.panda.refused == []
+
+
+def sync_cs(*, engaged=True, brake=False, can_valid=True, fresh=True, frame_ns=0, pressed=False, age_ns=0, pedals_ns=0):
+  return NS(out=NS(brakePressed=brake, canValid=can_valid, cruiseState=NS(enabled=engaged)), crz_btns_fresh=fresh,
+            crz_btns_ns=frame_ns, crz_btns_pressed=pressed, crz_btns_age_ns=age_ns, pedals_age_ns=pedals_ns)
+
+
+def test_the_sync_itself_never_presses_on_a_dropped_cruise_a_brake_or_the_drivers_button():
+  """CruiseButtonSync's own guards, whatever its caller asks: every caller also checks the cruise, but these are the last
+  line against a CANCEL that turns MAIN off."""
+  ms = 1_000_000
+  assert CruiseButtonSync().update(sync_cs(frame_ns=1), 1000 * ms, True)
+  for kwargs in ({'engaged': False}, {'brake': True}, {'can_valid': False}, {'fresh': False}, {'pressed': True},
+                 {'age_ns': MAX_AGE_NS + 1}, {'pedals_ns': MAX_AGE_NS + 1}):
+    assert not CruiseButtonSync().update(sync_cs(frame_ns=1, **kwargs), 1000 * ms, True), kwargs
+  assert not CruiseButtonSync().update(sync_cs(frame_ns=1), 1000 * ms, False)
+  for first in ({'brake': True}, {'pressed': True}):  # a brake, or a car frame carrying the driver's button: LOCKOUT_NS
+    sync = CruiseButtonSync()
+    assert not sync.update(sync_cs(frame_ns=1, **first), 1000 * ms, True)
+    assert not sync.update(sync_cs(frame_ns=2), 1000 * ms + LOCKOUT_NS - 1, True)
+    assert sync.update(sync_cs(frame_ns=3), 1000 * ms + LOCKOUT_NS, True)
+  sync = CruiseButtonSync()                         # one press per car frame, then LOCKOUT_NS
+  assert sync.update(sync_cs(frame_ns=1), 1000 * ms, True)
+  assert not sync.update(sync_cs(frame_ns=1), 1000 * ms + LOCKOUT_NS, True)
+  assert not sync.update(sync_cs(frame_ns=2), 1000 * ms + LOCKOUT_NS - 1, True)
+  assert sync.update(sync_cs(frame_ns=2), 1000 * ms + LOCKOUT_NS, True)
 
 
 # --- hybrid: MrccSwitch and cancel_stuck_mrcc ------------------------------------------------------------------------------
