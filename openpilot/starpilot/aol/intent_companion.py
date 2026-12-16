@@ -9,6 +9,21 @@ MAX_COMPANIONS = 16
 MAX_DRAIN = 32
 
 
+def restricted_by(intent, latest):
+  """intent with a newer sample's restrictions applied: a latch or arm only while both have it, a pause if either has it.
+  IntentState is frozen, so when the newer sample restricts nothing intent itself is returned (selfdrived merges two
+  samples every frame, and dataclasses.replace of an unchanged intent was a copy)."""
+  if (intent.allowedLatch and not latest.allowedLatch or not intent.pauseLateral and latest.pauseLateral or
+      not intent.pauseLongitudinal and latest.pauseLongitudinal or intent.lateralArmed and not latest.lateralArmed or
+      intent.optionalSetRelease and not latest.optionalSetRelease):
+    return replace(intent, allowedLatch=intent.allowedLatch and latest.allowedLatch,
+                   pauseLateral=intent.pauseLateral or latest.pauseLateral,
+                   pauseLongitudinal=intent.pauseLongitudinal or latest.pauseLongitudinal,
+                   lateralArmed=intent.lateralArmed and latest.lateralArmed,
+                   optionalSetRelease=intent.optionalSetRelease and latest.optionalSetRelease)
+  return intent
+
+
 class IntentCompanion:
   def __init__(self, sock):
     self.sock = sock
@@ -160,11 +175,7 @@ class IntentCompanion:
       _, _, latest = sample
       if latest.producerSessionId != intent.producerSessionId:
         return self._reject('producer_session_mismatch')
-      intent = replace(intent, allowedLatch=intent.allowedLatch and latest.allowedLatch,
-                       pauseLateral=intent.pauseLateral or latest.pauseLateral,
-                       pauseLongitudinal=intent.pauseLongitudinal or latest.pauseLongitudinal,
-                       lateralArmed=intent.lateralArmed and latest.lateralArmed,
-                       optionalSetRelease=intent.optionalSetRelease and latest.optionalSetRelease)
+      intent = restricted_by(intent, latest)
     if projection is None:
       # Save only after every ordinary fresh pair/latest/SM guard succeeded.
       self.verified_sm_projection = (sm_sample[0], sm_sample[2], self.integrity_epoch, self.session)

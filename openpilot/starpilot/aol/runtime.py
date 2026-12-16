@@ -10,10 +10,11 @@ from dataclasses import dataclass
 
 from capnp.lib.capnp import _DynamicStructReader
 
+from opendbc.car.frozen_params import frozen_bytes
 from opendbc.car.structs import car
 from openpilot.starpilot.aol.panda_faults import blocking_fault_mask
 from openpilot.starpilot.aol.vehicle import native_admission_key, native_matches_cp, native_profile_supported
-from openpilot.starpilot.aol.wire import INTENT_SERVICE, SAFETY_SERVICE, IntentState, decode_intent, decode_safety
+from openpilot.starpilot.aol.wire import INTENT_SERVICE, SAFETY_SERVICE, IntentState, SafetyState, decode_intent, decode_safety
 
 INTENT_MAX_AGE_NS = 30_000_000
 SAFETY_MAX_AGE_NS = 200_000_000
@@ -72,7 +73,25 @@ def current_intent(sm, *, car_state_ns: int, now_ns: int, previous: IntentState 
   return intent
 
 
+_inventory_memo: tuple | None = None  # (state, CP, CP's frozen bytes, result): a decoded wire and the frozen CarParams
+
+
 def native_inventory_matches_cp(state, CP) -> bool:
+  """_native_inventory_matches_cp, once per safety wire for the process's frozen CarParams: decode_safety returns the same
+  frozen SafetyState for the same wire bytes (pandad's 10 Hz) and the frozen CarParams cannot change (opendbc/car/
+  frozen_params.py; a re-freeze replaces its bytes object), so selfdrived's per-frame transport checks
+  (transport_pause._configured_transport_native) need not repeat it. Any other state or CarParams (a test's) runs it."""
+  global _inventory_memo
+  memo = _inventory_memo
+  if memo is not None and memo[0] is state and memo[1] is CP and memo[2] is frozen_bytes(CP):
+    return memo[3]
+  result = _native_inventory_matches_cp(state, CP)
+  key = frozen_bytes(CP) if type(state) is SafetyState else None
+  _inventory_memo = (state, CP, key, result) if key is not None else None
+  return result
+
+
+def _native_inventory_matches_cp(state, CP) -> bool:
   """Bind the selected serial to the ordered same-read configuration inventory.
 
   Historical v1 wires retain single-Panda compatibility only; they carry no

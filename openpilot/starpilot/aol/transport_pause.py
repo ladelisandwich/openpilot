@@ -1,4 +1,7 @@
 """Reason-qualified intent retention; this module never grants an axis."""
+from capnp.lib.capnp import _DynamicListReader
+
+from opendbc.car.frozen_params import frozen_bytes
 from openpilot.cereal import log
 from openpilot.starpilot.aol.transport_pause_session import (
   AvailabilityPause as AvailabilityPause, TransportPause as TransportPause, cp_identity as cp_identity,
@@ -6,6 +9,43 @@ from openpilot.starpilot.aol.transport_pause_session import (
 from openpilot.starpilot.aol.panda_faults import blocking_fault_mask, blocking_fault_list
 from openpilot.starpilot.aol.runtime import AXIS_MAX_AGE_NS, SAFETY_MAX_AGE_NS, current_native, native_inventory_matches_cp
 from openpilot.starpilot.aol.wire import SafetyState, decode_intent as decode_intent
+
+# _configured_transport_native's two panda scans, once per message for the process's frozen CarParams (selfdrived asks
+# every frame): the wire's inventory (a frozen SafetyState, the same object for the same bytes) and a received
+# pandaStates (an immutable reader, the same object until the next message). Keyed by identity, with strong references,
+# and by the frozen CarParams' bytes object (a re-freeze replaces it); anything else (a test's builder or list) is scanned.
+_inventory_scans: dict = {}
+_panda_scans: dict = {}
+
+
+def _inventory_blocked(native, cp, require_longitudinal):
+  key = frozen_bytes(cp) if type(native) is SafetyState else None
+  hit = _inventory_scans.get(require_longitudinal) if key is not None else None
+  if hit is not None and hit[0] is native and hit[1] is cp and hit[2] is key:
+    return hit[3]
+  blocked = any(p.safetyRxChecksInvalid or p.heartbeatLost or blocking_fault_mask(p.faults, cp) or
+                (require_longitudinal and native.requestedLongitudinal and str(config.safetyModel) not in ('silent', 'noOutput') and
+                 not p.controlsAllowed)
+                for p, config in zip(native.pandaInventory, cp.safetyConfigs, strict=True))
+  if key is not None:
+    _inventory_scans[require_longitudinal] = (native, cp, key, blocked)
+  return blocked
+
+
+def _pandas_configured(pandas, cp, native, require_longitudinal):
+  key = frozen_bytes(cp) if type(pandas) is _DynamicListReader else None
+  long_check = bool(require_longitudinal and native.requestedLongitudinal)
+  hit = _panda_scans.get(long_check) if key is not None else None
+  if hit is not None and hit[0] is pandas and hit[1] is cp and hit[2] is key:
+    return hit[3]
+  configured = all(int(p.safetyModel.raw) == int(c.safetyModel.raw) and p.safetyParam == c.safetyParam and
+    p.alternativeExperience == cp.alternativeExperience and not p.safetyRxChecksInvalid and
+    not p.heartbeatLost and not blocking_fault_list(p.faults, cp) and
+    (not require_longitudinal or not native.requestedLongitudinal or str(c.safetyModel) in ('silent', 'noOutput') or p.controlsAllowed)
+    for p, c in zip(pandas, cp.safetyConfigs, strict=True))
+  if key is not None:
+    _panda_scans[long_check] = (pandas, cp, key, configured)
+  return configured
 
 
 def _configured_transport_native(sm, cp, session, now_ns, native=None, *, require_longitudinal=True, allow_restricted_lateral=False):
@@ -23,10 +63,7 @@ def _configured_transport_native(sm, cp, session, now_ns, native=None, *, requir
       native.validUntilMonoTime - native.observedMonoTime > SAFETY_MAX_AGE_NS):
       return None
     if coherent and (not validated_here and not native_inventory_matches_cp(native, cp) or
-      any(p.safetyRxChecksInvalid or p.heartbeatLost or blocking_fault_mask(p.faults, cp) or
-          (require_longitudinal and native.requestedLongitudinal and str(config.safetyModel) not in ('silent', 'noOutput') and
-           not p.controlsAllowed)
-          for p, config in zip(native.pandaInventory, cp.safetyConfigs, strict=True))):
+      _inventory_blocked(native, cp, require_longitudinal)):
       return None
     # v2: producer-read 200ms lease; separate BOOTTIME veto.
     stamp = int(sm.logMonoTime['pandaStates'])
@@ -36,11 +73,7 @@ def _configured_transport_native(sm, cp, session, now_ns, native=None, *, requir
     pandas = sm['pandaStates']
     if not cp.safetyConfigs or len(pandas) != len(cp.safetyConfigs):
       return None
-    return native if all(int(p.safetyModel.raw) == int(c.safetyModel.raw) and p.safetyParam == c.safetyParam and
-      p.alternativeExperience == cp.alternativeExperience and not p.safetyRxChecksInvalid and
-      not p.heartbeatLost and not blocking_fault_list(p.faults, cp) and
-      (not require_longitudinal or not native.requestedLongitudinal or str(c.safetyModel) in ('silent', 'noOutput') or p.controlsAllowed)
-      for p, c in zip(pandas, cp.safetyConfigs, strict=True)) else None
+    return native if _pandas_configured(pandas, cp, native, require_longitudinal) else None
   except (AttributeError, KeyError, IndexError, TypeError, ValueError):
     return None
 

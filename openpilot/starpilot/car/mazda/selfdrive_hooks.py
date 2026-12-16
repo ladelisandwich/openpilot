@@ -19,9 +19,13 @@ from opendbc.car.mazda.stock_aol import (TI_RE_LAT_ONLY_PAUSE_MPS, TI_RE_LAT_ONL
                                          ti_re_qualified)
 from openpilot.cereal import log
 from openpilot.selfdrive.selfdrived.events import ET, Alert, AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
+from openpilot.starpilot.aol.intent import ButtonType
 from openpilot.starpilot.car.mazda.hybrid_buttons import HornBookmarks, mazda_hybrid_buttons_active, planner_experimental
 
 EventName = log.OnroadEvent.EventName
+# looked up once: the gate, the cues and the shutdown tail read them on every selfdrived frame
+DRIVE, PARK = structs.CarState.GearShifter.drive, structs.CarState.GearShifter.park
+DRIVER_TOGGLES = (ButtonType.mainCruise, ButtonType.lkas)
 
 # Always-on lateral cues (AolCues). Ad-hoc alerts as selfdrived's aolAvailability/warning: no EventName, no schema change.
 AOL_CUE_EVENT = 'mazdaAolCue'                # their own event type: only AolCues retires them
@@ -118,7 +122,7 @@ class LateralOnlyGate:
     self.armed = None  # the intent's lateralArmed last seen; None until one is seen, so a restart is never an arm
 
   def update(self, CS, *, active: bool, armed: bool | None = None) -> bool:
-    drive = CS.gearShifter == structs.CarState.GearShifter.drive
+    drive = CS.gearShifter == DRIVE
     rose = bool(armed and self.armed is False)
     if armed is not None:
       self.armed = bool(armed)
@@ -153,7 +157,7 @@ class ParkedOffTail:
   def update(self, events, CS, sm, *, enabled: bool, now_ns: int) -> bool:
     if CS.canValid and not CS.canTimeout:
       self.can_valid_ns = now_ns
-    parked = CS.gearShifter == structs.CarState.GearShifter.park and CS.standstill
+    parked = CS.gearShifter == PARK and CS.standstill
     if not parked or enabled:  # P first: the pandaStates are only read in P
       self.off_since_ns = 0
       self.ignition_on = self.switched_off = False
@@ -206,6 +210,7 @@ class AolCues:
     self.due = None              # (alert_type, since_ns): a cue to show once nothing else is up
     self.last_active_ns = 0
     self.toggle_ns = 0
+    self.cue_live = False        # a cue was handed to the AlertManager and may still be up: watch the shown alerts
 
   @staticmethod
   def _busy(alerts):
@@ -214,15 +219,14 @@ class AolCues:
 
   def update(self, alerts, clear_event_types, *, CS, intent, enabled, lateral_active, events, entries, frame, now_ns,
              held=False):
-    from openpilot.starpilot.aol.intent import ButtonType as Button
-    if any(event.type in (Button.mainCruise, Button.lkas) for event in CS.buttonEvents):
+    if any(event.type in DRIVER_TOGGLES for event in CS.buttonEvents):
       self.toggle_ns = now_ns
     if lateral_active or (held and self.armed and self.last_active_ns and now_ns - self.last_active_ns <= AOL_OFF_RECENT_NS):
       # a lateral-only pause (LateralOnlyGate) that began while steering still counts as steering: a drop when the car
       # pulls away again (the panda refusing a token lost at the stop) gets its Off cue
       self.last_active_ns = now_ns
     steering_expected = bool(CS.cruiseState.available and CS.canValid and not CS.canTimeout and
-                             CS.gearShifter == structs.CarState.GearShifter.drive)
+                             CS.gearShifter == DRIVE)
     if intent is not None:
       armed = bool(intent.lateralArmed)
       if armed and not self.armed:
@@ -240,10 +244,13 @@ class AolCues:
         self.due = None
     if self.on_pending and lateral_active:
       self.on_pending, self.due = False, (AOL_ON_ALERT, now_ns)
+    if self.due is None and not self.cue_live:
+      return alerts  # nothing to show and none of ours up: the shown alerts need no scan (most frames)
     shown = [entry.alert for entry in entries
              if entry.alert is not None and entry.active(frame) and entry.alert.event_type not in clear_event_types]
     busy = self._busy(alerts) or self._busy(shown)
-    if (busy or enabled) and any(alert.alert_type in (AOL_ON_ALERT, AOL_OFF_ALERT) for alert in shown):
+    self.cue_live = any(alert.alert_type in (AOL_ON_ALERT, AOL_OFF_ALERT) for alert in shown)
+    if (busy or enabled) and self.cue_live:
       clear_event_types.add(AOL_CUE_EVENT)
     if self.due is None:
       return alerts
@@ -253,7 +260,7 @@ class AolCues:
     if not still or now_ns - since_ns > AOL_CUE_DEFER_NS:
       self.due = None
     elif not busy:
-      self.due = None
+      self.due, self.cue_live = None, True
       return [*alerts, _cue(AOL_ON_ALERT, "Steering Assist On", "", AOL_ON_SECONDS) if kind == AOL_ON_ALERT else
               _cue(AOL_OFF_ALERT, "Steering Assist Off", "Cycle MAIN while moving, or press SET", AOL_OFF_SECONDS)]
     return alerts

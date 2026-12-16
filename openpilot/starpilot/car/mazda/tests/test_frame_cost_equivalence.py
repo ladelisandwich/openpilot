@@ -7,6 +7,8 @@ it replaced.
   - selfdrived.update_process_health and AolProcessFaultContext.observe scan each received managerState message once
   - card.current_native validates the safety wire once per step for card's frozen CarParams
   - selfdrived's source-deadline eligibility is computed once for its frozen CarParams
+  - the safety wire's inventory match and transport_pause's two panda scans run once per message for the frozen
+    CarParams, and intent_companion merges a newer intent sample without copying an unchanged intent (the integration)
 """
 import random
 from collections import deque
@@ -422,3 +424,117 @@ def test_source_deadline_eligibility_is_cached_only_for_the_frozen_carparams():
       assert check.call_count == 3  # frozen: once
     frozen_params.thaw()
   assert expected == (False,)  # the last one, param-0 GEN1 with stock longitudinal, is not a deadline owner
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the integration's selfdrived savings: the wire's inventory and the pandaStates once per message, no copy of an
+# unchanged intent (each against the work it replaced)
+
+def random_wire(rng, cp):
+  word = int(cp.safetyConfigs[0].safetyParam)
+  slot = PandaSlot(rng.choice((0, 0, 0, 1)), rng.choice(('panda', 'panda', '')), rng.choice((23, 23, 23, 0)),
+                   rng.choice((word, word, word, 0)), rng.choice((32, 32, 32, 0)), rng.random() < 0.7,
+                   rng.random() < 0.1, rng.random() < 0.1, rng.choice((0, 0, 0, 1, 1 << 2, 1 << 30)))
+  return SafetyState(1, True, 100, 200, 23, word, rng.random() < 0.5, rng.random() < 0.5, rng.random() < 0.5,
+                     rng.random() < 0.5, rng.choice(('panda', 'panda', 'other')), 'axis', rng.choice((0, 0, 50)),
+                     rng.choice(((slot,), (slot,), (slot,), (), (slot, slot))))
+
+
+@pytest.mark.parametrize('seed', range(4))
+def test_inventory_match_is_reused_only_for_the_same_wire_and_the_frozen_carparams(seed):
+  from openpilot.starpilot.aol import runtime
+  rng = random.Random(seed)
+  cp = ti_re()
+  wires = [random_wire(rng, cp) for _ in range(60)]
+  expected = [runtime._native_inventory_matches_cp(w, cp) for w in wires]
+  assert any(expected) and not all(expected)
+  with patch.object(runtime, '_native_inventory_matches_cp', wraps=runtime._native_inventory_matches_cp) as check:
+    assert [runtime.native_inventory_matches_cp(w, cp) for w in wires for _ in range(3)] == [e for e in expected for _ in range(3)]
+    assert check.call_count == 180  # not frozen: every call
+    frozen_params.freeze(cp)
+    assert [runtime.native_inventory_matches_cp(w, cp) for w in wires for _ in range(3)] == [e for e in expected for _ in range(3)]
+    assert check.call_count == 240  # frozen: once per wire object
+    twin = SafetyState(**{f: getattr(wires[-1], f) for f in SafetyState.__dataclass_fields__})
+    runtime.native_inventory_matches_cp(twin, cp)
+    assert check.call_count == 241  # an equal but other object is checked
+    frozen_params.freeze(cp)  # a re-freeze (new bytes): checked again
+    runtime.native_inventory_matches_cp(twin, cp)
+    assert check.call_count == 242
+    other = ti_re()
+    for _ in range(2):
+      runtime.native_inventory_matches_cp(twin, other)
+    assert check.call_count == 244
+
+
+def panda_states(rng, cp):
+  msg = log.Event.new_message()
+  pandas = msg.init('pandaStates', 1)
+  word = int(cp.safetyConfigs[0].safetyParam)
+  for p in pandas:
+    p.safetyModel = rng.choice(('mazda', 'mazda', 'mazda', 'noOutput'))
+    p.safetyParam = rng.choice((word, word, word, 0))
+    p.alternativeExperience = rng.choice((32, 32, 32, 0))
+    p.safetyRxChecksInvalid = rng.random() < 0.1
+    p.heartbeatLost = rng.random() < 0.1
+    p.controlsAllowed = rng.random() < 0.6
+    if rng.random() < 0.1:
+      p.faults = ['interruptRateCan1']
+  return msg.as_reader().pandaStates
+
+
+@pytest.mark.parametrize('seed', range(4))
+def test_transport_panda_scans_are_reused_only_for_the_same_messages_and_the_frozen_carparams(seed):
+  from openpilot.starpilot.aol import transport_pause
+  from openpilot.starpilot.aol.panda_faults import blocking_fault_list, blocking_fault_mask
+  rng = random.Random(seed)
+  cp = ti_re()
+
+  def inventory_blocked(native, require_longitudinal):  # the expression the helper replaced
+    return any(p.safetyRxChecksInvalid or p.heartbeatLost or blocking_fault_mask(p.faults, cp) or
+               (require_longitudinal and native.requestedLongitudinal and str(config.safetyModel) not in ('silent', 'noOutput') and
+                not p.controlsAllowed)
+               for p, config in zip(native.pandaInventory, cp.safetyConfigs, strict=True))
+
+  def pandas_configured(pandas, native, require_longitudinal):
+    return all(int(p.safetyModel.raw) == int(c.safetyModel.raw) and p.safetyParam == c.safetyParam and
+      p.alternativeExperience == cp.alternativeExperience and not p.safetyRxChecksInvalid and
+      not p.heartbeatLost and not blocking_fault_list(p.faults, cp) and
+      (not require_longitudinal or not native.requestedLongitudinal or str(c.safetyModel) in ('silent', 'noOutput') or p.controlsAllowed)
+      for p, c in zip(pandas, cp.safetyConfigs, strict=True))
+
+  wires = [w for w in (random_wire(rng, cp) for _ in range(80)) if len(w.pandaInventory) == 1]
+  readers = [panda_states(rng, cp) for _ in range(40)]
+  for frozen in (False, True):
+    if frozen:
+      frozen_params.freeze(cp)
+    for _ in range(3):  # three frames with the same messages, in an order that alternates the keys
+      for native in wires:
+        for require in (True, False, True):
+          assert transport_pause._inventory_blocked(native, cp, require) == inventory_blocked(native, require)
+      for pandas, native in zip(readers, wires, strict=False):
+        for require in (True, False):
+          assert transport_pause._pandas_configured(pandas, cp, native, require) == pandas_configured(pandas, native, require)
+  # only a decoded wire, a received (reader) pandaStates and the frozen CarParams are reused
+  assert transport_pause._inventory_scans and transport_pause._panda_scans
+  builder = log.Event.new_message().init('pandaStates', 1)
+  transport_pause._panda_scans.clear()
+  transport_pause._pandas_configured(builder, cp, wires[0], True)
+  assert not transport_pause._panda_scans
+
+
+def test_an_unchanged_intent_merge_is_the_intent_itself():
+  import itertools
+  from dataclasses import replace
+  from openpilot.starpilot.aol.intent_companion import restricted_by
+  fields = ('allowedLatch', 'pauseLateral', 'pauseLongitudinal', 'lateralArmed', 'optionalSetRelease')
+  for a, b in itertools.product(itertools.product((False, True), repeat=5), repeat=2):
+    intent = IntentState('card', 1, 1, 1, 2, *a[:3], True, *a[3:])
+    latest = IntentState('card', 2, 2, 2, 3, *b[:3], True, *b[3:])
+    merged = replace(intent, allowedLatch=intent.allowedLatch and latest.allowedLatch,
+                     pauseLateral=intent.pauseLateral or latest.pauseLateral,
+                     pauseLongitudinal=intent.pauseLongitudinal or latest.pauseLongitudinal,
+                     lateralArmed=intent.lateralArmed and latest.lateralArmed,
+                     optionalSetRelease=intent.optionalSetRelease and latest.optionalSetRelease)
+    result = restricted_by(intent, latest)
+    assert result == merged and all(getattr(result, f) is getattr(merged, f) for f in fields)
+    assert (result is intent) == (merged == intent)
