@@ -39,6 +39,12 @@ AOL_DRIVER_TOGGLE_NS = 1_000_000_000         # a MAIN/LKAS press this recent exp
 # ignitionCan fell (41--16 06:43:26.53 -> 27.00, 45--16 06:41:40.80 -> 41.32, 4f--14 20:15:02.92 -> 04.43).
 PARKED_OFF_DWELL_NS = 200_000_000            # ignitionCan false this long (two pandaStates) before the CAN alerts go
 PARKED_OFF_MAX_NS = 300_000_000_000          # and never for longer: a cable fault with the car on still shows after this
+# Only a switch-off: ignitionCan must fall within this of carState's last valid CAN. The car reports ignition off on a live
+# bus, so at the three logged parks ignitionCan fell 0.87 s (45--16 06:41:39.933 -> 40.799) and 0.91 s (41--16) after
+# carState's CAN went invalid, and 0.15 s before it (4f--14). A lost CAN or harness clears ignitionCan only through the
+# panda's timeout, at its fourth 1 Hz tick without an ignition frame (panda/board/main.c): 3-4 s after the bus went quiet,
+# well after carState's CAN went invalid, so the "Likely Faulty Cable" alert stays for that.
+PARKED_OFF_CLEAN_NS = 1_500_000_000
 PARKED_OFF_EVENTS = (EventName.canBusMissing, EventName.canError)
 
 
@@ -134,20 +140,36 @@ class ParkedOffTail:
   """The car switched off in P while the harness ignition still holds the device onroad: canBusMissing and canError are
   dropped once every pandaStates panda has shown ignitionCan false for PARKED_OFF_DWELL_NS, in P at a standstill (the
   carState kept from before the CAN went quiet), never while openpilot is enabled, and for at most PARKED_OFF_MAX_NS.
+  Only after a switch-off: ignitionCan must have fallen, seen in P, within PARKED_OFF_CLEAN_NS of carState's last valid
+  CAN; a lost CAN or harness with the car on (ignitionCan cleared by the panda's timeout) keeps its alert.
   Their alerts were "CAN Bus Disconnected: Likely Faulty Cable" and "Unknown Vehicle Variant". When the device goes
   offroad is unchanged (hardwared, from the ignition line); controlsMismatch and every other event are kept."""
   def __init__(self):
     self.off_since_ns = 0
+    self.can_valid_ns = 0      # the last step with carState's CAN valid
+    self.ignition_on = False   # ignitionCan seen on in P since the car was last out of P (or this process started)
+    self.switched_off = False  # it fell from there within PARKED_OFF_CLEAN_NS of valid CAN: the car was switched off
 
   def update(self, events, CS, sm, *, enabled: bool, now_ns: int) -> bool:
+    if CS.canValid and not CS.canTimeout:
+      self.can_valid_ns = now_ns
+    parked = CS.gearShifter == structs.CarState.GearShifter.park and CS.standstill
+    if not parked or enabled:  # P first: the pandaStates are only read in P
+      self.off_since_ns = 0
+      self.ignition_on = self.switched_off = False
+      return False
     try:
       pandas = sm['pandaStates']
-      ignition_off = bool(sm.seen['pandaStates'] and sm.alive['pandaStates'] and len(pandas) and
-                          not any(panda.ignitionCan for panda in pandas))
+      known = bool(sm.seen['pandaStates'] and sm.alive['pandaStates'] and len(pandas))
+      ignition_off = known and not any(panda.ignitionCan for panda in pandas)
     except (AttributeError, KeyError, TypeError, IndexError):
-      ignition_off = False
-    parked = CS.gearShifter == structs.CarState.GearShifter.park and CS.standstill
-    if not (ignition_off and parked and not enabled):
+      known = ignition_off = False
+    if known and not ignition_off:
+      self.ignition_on, self.switched_off = True, False
+    elif ignition_off and self.ignition_on:
+      self.ignition_on = False
+      self.switched_off = bool(self.can_valid_ns and now_ns - self.can_valid_ns <= PARKED_OFF_CLEAN_NS)
+    if not (ignition_off and self.switched_off):
       self.off_since_ns = 0
       return False
     self.off_since_ns = self.off_since_ns or now_ns
