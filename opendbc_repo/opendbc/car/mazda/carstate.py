@@ -13,7 +13,9 @@ GearShifter = structs.CarState.GearShifter
 # A wheel in WHEEL_SPEEDS at raw 0xFFFE or 0xFFFF (555.34 / 555.35 km/h, 154.26 m/s) is no speed at all. Seen only in
 # park with the engine off, in all 217 rlogs: a 60-70 ms burst in the shutdown tail (routes 0d, 41 and 45), all four
 # wheels at 0xFFFE for six frames and then 0xFFFF, between frames at 0 km/h (once 20 ms at a boot, route 0e). vEgo read
-# 154.26 m/s for those frames.
+# 154.26 m/s for those frames. Such a wheel reads as ENGINE_DATA's speed only while ENGINE_DATA (the panda's own speed
+# source, CarState.standstill) says the car is stopped. Moving, it passes through as before: a wheel-speed fault while
+# driving stays loud (154 m/s, "Speed Too High") instead of a frozen, plausible but wrong speed with no alert.
 WHEEL_SPEED_INVALID_RAW = 0xFFFE
 WHEELS = ("FL", "FR", "RL", "RR")
 CRZ_BUTTONS = ("CAN_OFF", "RES", "SET_P", "SET_M", "DISTANCE_LESS", "DISTANCE_MORE", "MODE_X", "MODE_Y", "TJA_BUTTON")
@@ -51,11 +53,10 @@ class CarState(CarStateBase):
     self.crz_btns_pressed = False
     self.crz_btns_age_ns = 0
     self.pedals_age_ns = 0
-    # the fork's Torque Interceptor with radar emulation: a wheel speed of raw 0xFFFE/0xFFFF holds the last real one, and
-    # every Torque Interceptor fault is logged (_log_ti_fault)
+    # the fork's Torque Interceptor with radar emulation: a wheel speed of raw 0xFFFE/0xFFFF reads as the stopped car's
+    # ENGINE_DATA speed (WHEEL_SPEED_INVALID_RAW), and every Torque Interceptor fault is logged (_log_ti_fault)
     ti_re = ti_re_qualified(CP)
     self.hold_invalid_wheel_speeds = ti_re
-    self.wheel_speeds_last = (0.0, 0.0, 0.0, 0.0)
     self.log_ti_faults = ti_re
     self.ti_seen_run = False
     self.ti_fault_ns: int | None = None
@@ -142,16 +143,15 @@ class CarState(CarStateBase):
     self.cancel_button = cp.vl["CRZ_BTNS"]["CAN_OFF"]
     self.las_button = int(cp.vl["MSG_05"]["LAS_BUTTON"] == 1)
 
-    wheels = tuple(cp.vl["WHEEL_SPEEDS"][w] for w in WHEELS)
-    if self.hold_invalid_wheel_speeds:
-      if any(round((v + 100.) * 100.) >= WHEEL_SPEED_INVALID_RAW for v in wheels):
-        wheels = self.wheel_speeds_last
-      else:
-        self.wheel_speeds_last = wheels
-    self.parse_wheel_speeds(ret, *wheels)
-
     # Match panda speed reading
     speed_kph = cp.vl["ENGINE_DATA"]["SPEED"]
+
+    wheels = tuple(cp.vl["WHEEL_SPEEDS"][w] for w in WHEELS)
+    if (self.hold_invalid_wheel_speeds and speed_kph <= .1 and
+        any(round((v + 100.) * 100.) >= WHEEL_SPEED_INVALID_RAW for v in wheels)):
+      wheels = (speed_kph,) * 4
+    self.parse_wheel_speeds(ret, *wheels)
+
     ret.standstill = speed_kph <= .1
 
     can_gear = int(cp.vl["GEAR"]["GEAR"])
