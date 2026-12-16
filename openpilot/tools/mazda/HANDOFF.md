@@ -87,7 +87,112 @@ verify.py pandad                           # prints the on-device pandad build s
   changes what the car is queried for at fingerprinting, which AOL depends on, so that needs a drive).
 
 
-## Always-on lateral: the startup arm, the low-speed gate and the driver's cues (2026-12-15, branch `sp7-cand-d`)
+## The December build: always-on lateral whenever MAIN is on, half the AOL CPU, the radar emulation fixes (2026-12-15)
+
+Built from the Dec 10-13 drives (routes 3f-4f, `logs/tools/inv-synth/spec/SPEC.md` R1-R16 with its reports) as four
+packages (CPU, withdrawal, arming, emulation), each reviewed by three judges (safety and logic, real-world driving,
+measurement), then integrated on `sp7-mazda-long-ti1` with every fix the judges required. Everything new is gated on the
+Torque Interceptor + radar emulation car (`stock_aol.ti_re_qualified`, safety param 265; the withdrawal parts on
+`starpilot/car/mazda/aol.long_withdrawal_owner`): param 0 and every other car run what they ran before. No panda firmware,
+pandad or schema change (`verify.py compiled`: nothing stale). The sections below say what each part does; this one
+holds what applies to the whole build.
+
+**What changes for the driver.**
+- Drive start with MAIN already on: about 1 s after holding 10 mph with light hands, no pedal and the wheel within 45 deg,
+  lateral-only steering starts with a "Steering Assist On" chime (a qlog approximation of the 17 December drives: 15 would
+  have armed, a median 27 s in; before, lateral came at the first SET, 44-282 s in).
+- Brake, CANCEL or the PCM dropping the cruise while engaged: the normal disengage chime, and steering continues (the
+  latch is kept; before, 31 of 40 such disengages silently lost steering). No "TAKE CONTROL IMMEDIATELY / Controls
+  Mismatch" from the pandad publication race (46--2 12:22:09.956, 42--12 12:13:55.560) or the first-CANCEL import stall
+  (40--48 19:37:57.969).
+- A MAIN off -> on press while driving arms and stays (before, 1 press in 6), with the On chime.
+- Stops: lateral-only lets go below about 4.5 mph and comes back by itself, silently, at about 7 mph once the wheel is
+  near straight and the hands relaxed. Lateral-only yields to the driver's opposing torque from 8 TI units (20 units leave
+  at most 320 counts, 28 none); engaged steering is unchanged.
+- An unexplained loss of the latch while not engaged with MAIN on: one "Steering Assist Off / Cycle MAIN while moving, or
+  press SET" cue.
+- Under radar emulation: a gas override sends ACC-active neutral frames instead of standby (the 4f--8 surge, +4.4 m/s^2
+  and Excessive Actuation, came from the car's own cruise driving on standby frames); when openpilot lets go at speed
+  (System Lagging, a soft disable) the car's cruise is cancelled with CANCEL presses in step with the car's own button
+  frames, so the car coasts instead of accelerating toward the set speed (41--8 06:34:54.6).
+- Home shows an Excessive Actuation lockout with an Acknowledge button; no "CAN Bus Disconnected" for the 1-3 min after
+  switching the car off in P.
+- CPU (x86 replay, AOL on/off from the same tree, `logs/tools/integrate/rank_final_*.txt`): card 1.49-1.50x its AOL-off
+  cost (9ecb1b6fd: 1.99-2.00x), selfdrived 1.63-1.64x (2.13-2.14x); per frame card 998 -> 730 us, selfdrived 809 ->
+  560 us; what AOL adds per frame halves (card 498 -> 240 us, selfdrived 429 -> 217 us). On the device, INFERRED (a
+  linear map onto the December procLog): card about 52 % and selfdrived about 45 % of a core at normal clock (66/60 %
+  before, 40/34 % without AOL), about 78/69 % on a capped-clock drive (99/93 %).
+
+**Constants** (each needs a drive before it is changed).
+
+| What | Where | Value |
+|---|---|---|
+| Startup arm: speed, steady time, wheel, driver torque | `stock_intent.TI_RE_STARTUP_MIN_MPS`, `_DWELL_NS`, `_MAX_STEER_ANGLE_DEG`, `_MAX_DRIVER_TORQUE` | 4.5 m/s, 1.0 s, 45 deg, 15 units |
+| Startup retries after a refusal | `TI_RE_STARTUP_RETRIES`, `TI_RE_STARTUP_RETRY_GAP_NS` | 3, 2 s apart |
+| First grant after an arm (param 265) | `stock_aol.TI_RE_NATIVE_GRANT_GRACE_NS` | 400 ms (param 0: 200 ms) |
+| Lateral-only pause / resume | `stock_aol.TI_RE_LAT_ONLY_PAUSE_MPS`, `TI_RE_LAT_ONLY_RESUME_MPS` | 2.0 / 3.0 m/s |
+| Resume only with | `TI_RE_LAT_ONLY_RESUME_MAX_ANGLE_DEG`, `TI_RE_LAT_ONLY_RESUME_MAX_DRIVER_TORQUE` | 45 deg, 8 units |
+| Lateral-only driver allowance | `values.CarControllerParams.STEER_DRIVER_ALLOWANCE_LAT_ONLY` | 8 (engaged 15) |
+| LONG withdrawal excused until carState confirms | `aol.LONG_WITHDRAWAL_CONFIRM_NS` | 200 ms |
+| A MAIN arm survives the older idle axis | `runtime.AXIS_MAX_AGE_NS` | 30 ms |
+| Cruise drop after openpilot lets go: first CANCEL, last press, keepalive end | `pcm_cruise.CANCEL_AFTER_NS`, `CANCEL_UNTIL_NS`, `KEEPALIVE_UNTIL_NS` | 0.2, 1.5, 1.8 s |
+| Gas release at a stop; host CAN invalid | `pcm_cruise.GAS_RELEASE_NS`, `CAN_LAG_NS` | 0.1, 0.5 s |
+| CANCEL lockout (after a press, the brake, a driver button frame); frame age | `buttons.LOCKOUT_NS`, `MAX_AGE_NS` | 0.3 s, 40 ms |
+| Cues | `selfdrive_hooks.AOL_ON_SECONDS`, `AOL_OFF_SECONDS`, `AOL_OFF_RECENT_NS`, `AOL_CUE_DEFER_NS` | 1.5 s, 2 s, 2 s, 3 s |
+| Shutdown tail | `PARKED_OFF_DWELL_NS`, `PARKED_OFF_CLEAN_NS`, `PARKED_OFF_MAX_NS` | 0.2 s, 1.5 s, 300 s |
+| AOL settings read | card's and selfdrived's params threads | once a second |
+| athenad short session, log forwarding; upload refusal | `athenad.HEALTHY_CONNECTION_S`, `LOG_FORWARD_DELAY_S`; `uploader.REJECTED_BACKOFF_S` + jitter | 60 s, 10 s; 30-35 min |
+
+**The judges' fixes** (one commit each): the startup arm waits for the wheel within 45 deg and a pedal at the arm frame is
+pinned by its test (real world, measurement); lateral-only resumes only with a near-straight wheel and relaxed hands, and
+card keeps the latch meanwhile (real world; the card-side copy is the integration's, since the gate alone would have
+dropped the latch 400 ms into every such pull-away); no openpilot CANCEL within 0.3 s of the driver's own cruise button
+(safety: a slow PCM could have taken it on a dropping cruise and switched MAIN off); an invalid wheel speed reads as the
+stopped car's speed only while ENGINE_DATA says stopped (safety, real world: the first version froze vEgo while moving);
+the parked CAN-alert filter applies only after a switch-off (safety); selfdrived's per-message panda checks (measurement:
+the merged packages measured 1.81x). The lift of the low-speed pause needs the cruise not engaged (a safety hardening).
+
+**Known gaps, said plainly.**
+- R2b not done: MAIN off while engaged, or a brake at a standstill while engaged, can still raise Controls Mismatch if
+  pandad's wire beats carState (both axes denied; never seen in 59 AOL segments). Genuine panda faults keep their
+  immediate critical; a genuine panda-only LONG denial is now critical up to 200 ms later (LONG output is withdrawn at
+  once either way).
+- Genuine faults (a TI reboot, CAN errors, a real mismatch) still clear the latch: cycle MAIN while moving, or SET.
+- A MAIN cycle at a standstill cannot arm this car (the panda grants only while moving); a SET or RES below 19 mph before
+  the startup arm uses up the panda's boot grant (the arm is refused, retries end; cycle MAIN while moving).
+- A brake no longer releases the wheel in lateral-only: the escape is wheel torque (28 units and more leave no TI torque)
+  or MAIN off. Driver-monitoring nags will rise with the time lateral is on.
+- Nothing happens at a standstill after openpilot lets go under emulation (no CANCEL, no keepalive: the PCM's reaction to a
+  released emulated hold is unknown and needs a parked test).
+- INFERRED, needs the car: that the PCM adds no drive torque under the ACC-active neutral frames while the gas is pressed;
+  that one synchronized CANCEL drops this PCM's cruise (one data point, 4f--9 20:10:04.008); if it does not, presses end
+  at 1.5 s (`mazdaEmulationCruiseDropFailed`) and the old drive-on behaviour returns at 1.8 s. A reflex CANCEL from the
+  driver after the cruise has already dropped switches MAIN off (AOL ends with no cue; a MAIN press recovers).
+- The emulation changes (R9-R11, R16b, the TI fault log) gate on `ti_re_qualified(CP)` without `marked_only`, so they stay
+  on with Always On Lateral turned off (intended: the surge does not depend on AOL).
+- The MRCC-master CANCEL path (O7) still collides with the car's own button frames at random (owner's decision).
+- TI faults above 45 km/h are only logged (`mazdaTiFault`), not shown. The lag drops (41--8, 49--15; O4 not done) now
+  give an Off cue instead of silence.
+
+**First drive.**
+- The On chime about 1 s after reaching 10 mph with light hands and a straight wheel; with a foot on the gas it waits for
+  the lift-off.
+- Brake and CANCEL while engaged: the normal disengage chime, steering continues, no Controls Mismatch in onroadEvents
+  except with a genuine fault.
+- MAIN off and on while moving: the On chime once lateral is active.
+- A light in lateral-only: no steering below about 4.5 mph; turning out of it, steering returns after the turn at about
+  7 mph or more, silently.
+- Empty lot under emulation: a light gas press from a stop shows no surge and the release is smooth. An MRCC long press
+  above 19 mph while emulating completes with MAIN still on. No `mazdaEmulationCruiseDropFailed` in the logs.
+- Switch off in P: no "CAN Bus Disconnected" for the tail.
+- procLog: card at most about 55 %, selfdrived about 50 %, athenad under 2 %; `cpu_freq_state` events in the rlog.
+
+**Owner actions** (not code): after installing, if the device stays offroad, press Acknowledge Excessive Actuation on
+Home (or remove `Offroad_ExcessiveActuation` over SSH). Optionally `LKASButtonControl=3` as a steering-only off switch,
+after a parked test of the LAS button.
+
+
+## Always-on lateral: the startup arm, the low-speed gate and the driver's cues (2026-12-15)
 
 From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). Torque Interceptor + radar emulation only
 (`stock_aol.ti_re_qualified`, safety param 265): param 0 and every other car behave as before.
@@ -98,8 +203,9 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). 
   the drive. A disarming event now only restarts a dwell. Card arms once all of these held for 1.0 s
   (`TI_RE_STARTUP_DWELL_NS`): the idle native/axis readiness proof, CAN valid, MAIN on and cruise not engaged, D, at least
   4.5 m/s (`TI_RE_STARTUP_MIN_MPS`, about 10 mph), driver torque at most 15 TI counts (`TI_RE_STARTUP_MAX_DRIVER_TORQUE`, the
-  engaged driver allowance), no steer, ACC or host fault, CANCEL not held; and no pedal at the arm itself (the panda grants
-  its boot token only with no pedal). Not steeringPressed: the TI's 6-count threshold is crossed by hands just guiding the
+  engaged driver allowance), the wheel within 45 deg (`TI_RE_STARTUP_MAX_STEER_ANGLE_DEG`: not in the middle of a turn;
+  route 3f would have armed at +101 deg), no steer, ACC or host fault, CANCEL not held; and no pedal at the arm itself (the
+  panda grants its boot token only with no pedal). Not steeringPressed: the TI's 6-count threshold is crossed by hands just guiding the
   wheel (85 % of the frames at the arm speed in 45--0, 79 % in 41--0), and with it neither drive start would have armed.
   Replays (`inv-aol-always/card_intent_replay.py`, STARTUP=1): 45--0 arms at 06:25:36.66, 41--0 at 06:27:01.81.
 - **Retries.** When the panda refuses before it ever granted (its boot grant waits through a pedal, so a foot on the gas at
@@ -114,14 +220,24 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). 
 - **Low-speed gate** (`selfdrive_hooks.LateralOnlyGate`, one OR term in `selfdrived._decide_aol_axes`, evaluated on every
   call because it keeps state; constants `stock_aol.TI_RE_LAT_ONLY_PAUSE_MPS` = 2.0 and `TI_RE_LAT_ONLY_RESUME_MPS` = 3.0).
   Lateral-only output (openpilot not engaged) stops after a stop, below 2.0 m/s, outside D, with a door open or the
-  driver's belt unlatched, and comes back by itself, with no chime, at 3.0 m/s (about 7 mph) in D; once steering it
-  continues down to 2.0 m/s. Engaged steering is never gated, at a standstill neither. The latch is kept: for param 265
+  driver's belt unlatched, and comes back by itself, with no chime, at 3.0 m/s (about 7 mph) in D once the wheel is within
+  45 deg and the driver's torque at most 8 units (`TI_RE_LAT_ONLY_RESUME_MAX_ANGLE_DEG`, `TI_RE_LAT_ONLY_RESUME_MAX_DRIVER_TORQUE`,
+  `stock_aol.ti_re_lateral_only_resumes`). At 3 m/s a pull-away is usually still the turn out of the stop (65 logged
+  resumes: wheel at a median 144 deg, 44 above 45 deg), where the TI pushed into the turn and overshot against the driver at
+  the exit; waiting delays 55 of the 65 by a median 4.1 s, never past the next stop. Once steering it continues down to
+  2.0 m/s, through turns too. Engaged steering is never gated, at a standstill neither. The latch is kept: for param 265
   card's `stock_aol.temporary_restriction` also covers vEgo < 3.0 m/s and door/belt, so neither the immediate
   native-denial rejection nor the 400 ms grace drops it (route 43 13:15:45.634, the logged pull-away drop at 0.27 m/s with
-  the stop's refusal still on the wire: this tree keeps the latch, `logs/tools/build-arming/pullaway_43.py`), and pandad's
+  the stop's refusal still on the wire: this tree keeps the latch, `logs/tools/build-arming/pullaway_43.py`); past 3 m/s,
+  while the resume waits for the wheel, card runs a copy of the pause on the same car state (`stock_aol.TiReLateralOnlyHold`
+  in the Mazda card intent, one term of the restricted argument of card's native observation) that stops the missing-grant
+  timer (a refusal of a request still drops the latch). Over the 17 December drives (149,051 carState frames) card's
+  restriction holds in every frame the gate withholds output (`logs/tools/integrate/gate_card_alignment.py`). pandad's
   retain-arm heartbeat keeps the panda's token while nothing is requested.
 - **MAIN pressed while rolling below 3 m/s** lifts the pause until the car reaches 3 m/s or stops: the panda's MAIN grant
   lapses unless a lateral request follows within 300 ms (`mazda_stock_aol.h`), so a gated press would be refused at 3 m/s.
+  A MAIN press while the resume waits for the wheel above 3 m/s resumes at once (the driver asked). Only with the cruise
+  not engaged: an engagement's own arm never lifts the pause.
   **MAIN pressed at a standstill does not arm** on this car, before this build either: the panda grants output only while
   moving, and card resets a fresh arm the panda refuses (`logs/tools/build-arming/standstill_arm_probe.py`). With the gate
   the arm is held and refused at 3 m/s instead. Cycle MAIN while moving.
@@ -138,11 +254,12 @@ From the December drives (`logs/tools/inv-synth/spec/SPEC.md`, R3, R5 and R12). 
 - The `stock_aol.py` edits change FLM's steering-compatibility token; moot while learning is off for this car.
 - **First drive:** the On chime about 1 s after reaching 10 mph with no pedal and light hands; with the foot on the gas it
   waits for the lift-off. MAIN off and on again while moving: the On chime once lateral is active. At a light in
-  lateral-only: steering lets go below about 4.5 mph and comes back by itself at about 7 mph, without a chime. Backing out
-  of a space and pulling away with the wheel turned: no steering until about 7 mph.
+  lateral-only: steering lets go below about 4.5 mph and comes back by itself at about 7 mph once the wheel is near
+  straight and the hands relaxed, without a chime; turning out of the light it waits until the turn is done. Backing out
+  of a space and pulling away with the wheel turned: no steering until about 7 mph and a straight wheel.
 
 
-## Excessive Actuation: acknowledge it on the StarPilot Home (2026-12-15, branch `sp7-cand-d`)
+## Excessive Actuation: acknowledge it on the StarPilot Home (2026-12-15)
 
 After any Excessive Actuation trip selfdrived sets `Offroad_ExcessiveActuation`, and hardwared's `no_excessive_actuation`
 startup condition keeps the device offroad while that key exists, Force On-road included (SPEC C6). The stock offroad
@@ -159,7 +276,7 @@ alerts panel with its "Acknowledge Excessive Actuation" button is not part of th
   `Offroad_ExcessiveActuation` over SSH). It goes onroad at the next ignition.
 
 
-## The shutdown tail: no "CAN Bus Disconnected" after switching the car off (2026-12-15, branch `sp7-cand-d`)
+## The shutdown tail: no "CAN Bus Disconnected" after switching the car off (2026-12-15)
 
 The harness ignition line stays high 52-174 s after the car is switched off, so the device stays onroad while the car's
 ECUs go quiet within about half a second, and "CAN Bus Disconnected: Likely Faulty Cable" showed for the whole tail at
@@ -172,12 +289,117 @@ every park (45: 151 s, 4f: 53 s; bugs-logs finding 5). That teaches the driver t
   carState kept from before the CAN went quiet), never while enabled, and for at most 300 s (`PARKED_OFF_MAX_NS`), after
   which a cable fault with the car on shows again. When the device goes offroad is unchanged (hardwared, from the ignition
   line); controlsMismatch and every other event stay.
+- Only after a switch-off: ignitionCan must have fallen, seen in P, within 1.5 s (`PARKED_OFF_CLEAN_NS`) of carState's
+  last valid CAN. The car reports ignition off on a live bus: carState's CAN went invalid 0.87 s (45--16) and 0.91 s
+  (41--16) before ignitionCan fell, and 0.15 s after it (4f--14). A lost CAN or harness with the car on clears
+  ignitionCan only by the panda's timeout (its fourth 1 Hz tick without an ignition frame, 3-4 s), so its "Likely Faulty
+  Cable" alert stays (a safety judge's finding; the first version hid it for up to 300 s, and after a shift to D too).
 - 0.2 s, not 2 s: the alert's 1 s creation delay ran out 0.47-1.5 s after ignitionCan fell (41--16 06:43:27.0, 45--16
   06:41:41.3, 4f--14 20:15:04.4), so with 2 s it would still flash for 0.5-1.5 s at every park. Replayed on those three
   parks (`logs/tools/build-arming/tail_replay.py`): without the filter the alert starts at exactly the logged times and
   stays to the end of each replayed window (151 s on 45, 53 s on 4f; the 41 window ended after 73 s), with it never; the
-  45--16 mid-drive alert at 06:41:21.3 is unchanged.
+  45--16 mid-drive alert at 06:41:21.3 is unchanged. The same with the switch-off check
+  (`logs/tools/integrate/r16a_tail_replay.txt`).
 - **First drive:** switch the car off in P: the screen stays on for a minute or two without "CAN Bus Disconnected".
+
+
+## Brake, CANCEL and PCM drops while engaged: the latch stays, no Controls Mismatch (2026-12-15)
+
+For the TI + radar emulation car with openpilot longitudinal (param 265, `starpilot/car/mazda/aol.long_withdrawal_owner`).
+The panda withdraws LONG on the PEDALS frame that carries the brake, the CANCEL's cruise drop or the PCM's own cruise
+drop, and pandad publishes that before carState has parsed the same frame.
+- Card (`transport_pause.TransportPauseFeedback._native_long_withdrawal_lateral_current`): Ford-shaped exemptions keep the
+  AOL latch when the panda withdraws LONG before carState shows the brake, CANCEL or PCM drop, only with MAIN on, in D, and
+  the doors and belt closed (`aol.long_withdrawal_context`, `long_withdrawal_shown`). Genuine faults still reset: rx
+  invalid, heartbeat lost, relay or blocking faults (also only in the newer pandaStates), LAT denied, a wire older than
+  200 ms, another panda serial, R/N, MAIN off, a door, the belt, any soft or immediate disable event. Replay
+  (`inv-aol-always/replay_batch.py`): the logged latch drops at 45--5 06:31:00.868, 45--6 06:32:08.469 and 45--14
+  06:40:10.804 are gone.
+- selfdrived (`ordinary_native_long_withdrawal`): that race is an ordinary disengage for at most 200 ms
+  (`aol.LONG_WITHDRAWAL_CONFIRM_NS`, from the withdrawn wire's stamp); still unconfirmed after that it is critical as before
+  (`aol.long_withdrawal_unconfirmed`, OR-ed into `lost_permission`; a held gas postpones it to the release). A
+  longitudinal-only engagement (lateral paused, or the TI faulted, 42--12) is covered too, with the panda's own health in
+  place of the TI's steerFaultTemporary. Replays (`inv-cpu/bench.py`): no critical at 46--2 12:22:09.956 or 42--12
+  12:13:55.560, the normal pcmDisable / pedalPressed disengage instead.
+- A MAIN off -> on arm survives selfdrived's older idle step for one axis lifetime (30 ms;
+  `aol.prior_main_off_intent_current`, GM's rule for this car): 41--8 06:34:42.667 armed for one card step and was reset
+  at .677; now it holds.
+- Not done: R2b (see the build section above). Re-scan new drives with `logs/tools/build-withdrawal/lat_denied_scan.py`.
+
+
+## Radar emulation: the car's cruise while openpilot is not commanding it; CANCEL in step with the car (2026-12-15)
+
+`opendbc/car/mazda/pcm_cruise.py` and `buttons.py`, gated on `ti_re_qualified(CP)` (AOL on or off).
+- With the stock radar silenced openpilot's CRZ_INFO/CRZ_CTRL are the PCM's ACC master, and standby frames with the cruise
+  engaged let the PCM drive on its own toward the set speed. When openpilot is engaged but not commanding (a gas override,
+  a paused longitudinal axis, MrccSwitch's inactive window), moving or with the gas pressed, the frames now say "ACC
+  active, neutral" (KEEPALIVE: CRZ_INFO ACC_ACTIVE 1, ACCEL_CMD 0, no stop or hold bits; CRZ_CTRL CRZ_ACTIVE 1, the
+  engaged profile, ACC_ACTIVE_2 0 under the gas), as the stock radar does (20 logged episodes), and the gas is acted on in
+  the cycle carState shows it (P7). Only while `PandaControls` says the panda allows CRZ_ACTIVE; otherwise standby as
+  before. Replay of 4f--8 20:09:03.870-04.830: standby CRZ_INFO 48/48 -> 0/48.
+- When openpilot lets go of a cruise it was running, while moving and without the brake: KEEPALIVE from the first frame, a
+  CANCEL from 0.2 s, presses at most every 0.3 s until PEDALS shows the cruise off, none after 1.5 s (carlog
+  `mazdaEmulationCruiseDropFailed`), keepalive until 1.8 s (the panda can drop controls_allowed from 2.0 s after pandad's
+  heartbeat stops saying engaged), then standby as before. Nothing at a standstill. Replay of 41--8: CANCELs at 54.820,
+  55.126, 55.426, 55.730, each just after a car frame.
+- `buttons.CruiseButtonSync`: a CANCEL goes out only in the control cycle that received a car CRZ_BTNS frame, with its
+  counter + 1, while PEDALS shows the cruise engaged and both frames are at most 40 ms old, CAN valid, no brake within
+  0.3 s, no press within 0.3 s, and no driver button in that frame or within 0.3 s of one. Used by the drop above,
+  MrccSwitch (both stages) and `cancel_stuck_mrcc`; the MRCC-master `CC.cruiseControl.cancel` path and RES keep their
+  frame % 10 timing (O7). The only openpilot CANCELs on the device (4f--8/9) collided with the car's frames 249 of 251
+  times; in replay 0 of 4.
+- Lateral-only driver allowance 8 instead of 15 (`CarControllerParams.STEER_DRIVER_ALLOWANCE_LAT_ONLY`, both TI channels): replay of
+  45--12, driver opposing 20-24 units: mean command 279 -> 213 counts, 400+ counts 16 % -> 0 %; resting hands unchanged.
+- A wheel speed of raw 0xFFFE/0xFFFF (the 60-70 ms shutdown bursts in park) reads as ENGINE_DATA's speed only while
+  ENGINE_DATA says the car is stopped; moving it passes through, so a wheel-speed fault stays loud. Each TI fault and its
+  violation code is logged once (`mazdaTiFault`, and a "running" line when it recovers); nothing reads it.
+
+
+## CPU: card/selfdrived per frame, athenad, the CPU clock log (2026-12-15)
+
+With always-on lateral card ran 63-69 % and selfdrived 57-63 % of a core (38-42 / 32-35 % without it, route 23), and
+93-99 % on the drives where the big cores ran ~1.65x slower (41, 49: every System Lagging onset). Nothing here changes
+what card or selfdrived publish: recorded whole segments are byte-identical before and after (`inv-cpu/bench.py compare`;
+the CPU package on 6 segments, 68,307 frames; the integration's own CPU commit on 9 segments, 101,767 frames).
+
+- **Once per drive, not per frame** (R7). Card freezes its CarParams at its first step (`card.guard_car_params`; every
+  write is in `Car.__init__`) and checks at every later step that it is unchanged (a write is seen from the next step on
+  and logged as `card.car_params_changed`); selfdrived freezes the reader it loads (`opendbc/car/frozen_params.py`). For
+  that one object `starpilot/aol/preload.py` memoizes ~45 pure CarParams predicates of every brand (`STATIC`), and
+  config_cache / the AOL policy cache use its bytes; any other CarParams (a test's builder, a copy) runs the original code.
+  Rules for later merges: never write card's CarParams outside `__init__` (`test_frozen_params.py` checks card.py by AST;
+  with `FROZEN_PARAMS_VERIFY=1` any use after a write raises), and only pure functions of CarParams go in `STATIC`.
+- **No first-use import mid-drive** (P4). `preload()` imports the target of every function-local import of card,
+  selfdrived, controlsd and the AOL modules at process start: the first CANCEL of a drive imported a Hyundai module in
+  selfdrived (39.5 ms at 40--48 19:37:57.969, the Controls Mismatch; 26.9 ms at 41--6), card's first control step FLM
+  (43 ms in replay of 41--0). A new function-local import there must be added to `preload.MODULES` (`test_preload.py`
+  fails otherwise).
+- Also: `MazdaStockCardIntent.update` reads CS through a view instead of copying it; selfdrived asks the cancel and
+  below-engage exceptions only with their event, imports `_decide_aol_axes`' helpers once, checks its model/DM inputs and
+  the reverse pause once per frame and its source-deadline eligibility once per drive; card and selfdrived scan each
+  managerState once (2 Hz); card validates the safety wire once per step. The integration added: the wire's inventory
+  match (`runtime.native_inventory_matches_cp`) and `transport_pause._configured_transport_native`'s two panda scans once
+  per message for the frozen CarParams, no copy of an unchanged intent in `intent_companion` (`restricted_by`), and
+  cheaper Mazda hooks. `test_frame_cost_equivalence.py` compares each with the work it replaced.
+- **Measured** (x86, 45--8 / 4f--3, pinned, minimum of 6 interleaved runs, AOL on/off from the same tree,
+  `logs/tools/integrate/rank_final_*.txt`): card 1.49 / 1.50 (9ecb1b6fd 2.00 / 1.99), selfdrived 1.63 / 1.64 (2.13 / 2.14).
+  The CPU package alone measured card 1.47 / 1.48 and selfdrived 1.70 / 1.71 this way; the four packages merged before the
+  integration's CPU commit 1.73-1.81. The spec's limits were card <= 1.6 and selfdrived <= 1.7 after integration.
+- **Settings once a second** (O11): card's and selfdrived's params threads read the AOL settings (about 20 param files)
+  at 1 Hz instead of 10 Hz, so a changed AOL setting is in effect within 1 s (was 0.1 s).
+- **athenad and the uploader** (R8). The backend accepts this device's websocket and drops it 0.1 s later (or
+  refuses upload_url): athenad reconnected every ~2 s forever, at ~50 % of a little core, and the uploader rescanned
+  the log root every ~3 min. Now a session shorter than 60 s counts as a failed attempt (backoff up to 128 s, about
+  one attempt a minute; a session of 60 s or more resets it, so a healthy server after a network change reconnects at
+  once), logs are forwarded only after 10 s on a connection, the swaglog scan reads the provider config once, the
+  upload threads subscribe to deviceState only when an item arrives (and then wait for it before the metered check),
+  the JWT key is parsed once per Api, and a 4xx from upload_url (not 429) waits 30-35 min. The logs now say why:
+  `athenad.ws_recv.server_close` (code, reason), `athenad.main.short_session`, `upload_failed` with "HTTP <status>".
+- **CPU clock diagnostics** (R14), log only: hardwared logs `cpu_freq_state` after every `set_power_save` and once a
+  minute onroad: policy0/policy4 governor, scaling_max_freq, scaling_cur_freq, cpu4-7 online, and each devfreq
+  device's governor and frequency. On a normal drive policy4_max_freq should read 1689600 (the onroad cap); a slow
+  drive with a different picture is the lead for the 1.65x state. The cap itself is unchanged.
+- The numbers behind this section: `logs/tools/build-perf/` (rank, equivalence, sweep logs) and `logs/tools/integrate/`.
 
 
 ## StarPilot 7: the first drives and what changed after them (2026-11-25, PC session)
