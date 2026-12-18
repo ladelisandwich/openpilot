@@ -1,0 +1,254 @@
+"""Mazda Torque Interceptor + radar emulation (safety param 265): a steering refusal the car's own camera explains is
+not a Controls Mismatch while openpilot is engaged (starpilot/car/mazda/aol.lateral_withdrawal_excused).
+
+The panda refuses all of this car's steering while the car camera reports its fault (CAM_LKAS ERR_BIT_1), engaged too.
+On route 00000050 that refusal raised "TAKE CONTROL IMMEDIATELY / Controls Mismatch" and openpilot cancelled the car's
+cruise twice (07:43:33 under emulation: the wire's refusal .012, the CAM_LKAS frame .022, the mismatch .020; 07:51:18 under
+MRCC). card publishes the fault on starpilotCarState (lateralAuthorityUnavailable); a LAT-only refusal it shows at the
+refused step, or within 200 ms of the first refused wire, keeps openpilot engaged on gas and brake with steering off and
+no cancel; still unexplained after 200 ms it is critical as before. Every other refusal (LONG too, controls_allowed
+gone, another panda, a sick or stale wire, the stock car, another brand) stays critical at once, and a lateral-only
+refusal is unchanged (no alarm either way). Real SelfdriveD and Controls with this car's CarParams; synthetic clock and
+transport (R2's harness, test_mazda_ti_ordinary_long_withdrawal.py)."""
+from types import SimpleNamespace as NS
+
+import pytest
+from opendbc.car import structs
+from openpilot.cereal import log, messaging
+from openpilot.starpilot.aol.tests import test_ioniq_availability as fixture
+from openpilot.starpilot.aol.tests.test_mazda_ti_ordinary_long_withdrawal import BASE, TICK, critical, harness, panda_messages
+from openpilot.starpilot.car.mazda import aol
+from openpilot.starpilot.car.mazda.aol import LAT_WITHDRAWAL_CONFIRM_NS
+from openpilot.starpilot.car.mazda.selfdrive_hooks import MazdaSelfdrive
+
+EventName = log.OnroadEvent.EventName
+REFUSED = {'allowed': False}  # the panda denies LAT alone: LONG requested and allowed, controls_allowed
+BOUND = LAT_WITHDRAWAL_CONFIRM_NS // TICK  # steps
+
+
+def first_ns(sd):
+  return getattr(sd, '_mazda_lat_withdrawal_first_ns', 0)
+
+
+@pytest.fixture
+def engaged():
+  stack, sd, cs, drive = harness()
+  with stack:
+    yield sd, cs, drive
+
+
+@pytest.fixture
+def logged(monkeypatch):
+  out = []
+  monkeypatch.setattr(aol, '_lateral_withdrawal_log', lambda sd, stage, after_ns, v_ego: out.append((stage, after_ns)))
+  return out
+
+
+def assert_engaged_without_steering(sd, axis, state, command):
+  assert not critical(sd, axis) and not sd.aol_authority_lost, (str(axis.faultReason), sd.events.names)
+  assert state.enabled and str(axis.faultReason) == 'none'
+  assert axis.desiredLateral and not axis.lateralActive and not command.latActive  # the panda refuses it either way
+  assert axis.longitudinalActive and command.longActive                           # gas and brake stay with openpilot
+  assert not command.cruiseControl.cancel                                         # and the car's cruise stays
+
+
+def test_the_camera_at_the_refused_step_keeps_openpilot_engaged_on_gas_and_brake(engaged, logged):
+  sd, cs, drive = engaged
+  axis, state, command = drive(10, authority_unavailable=True, **REFUSED)
+  assert_engaged_without_steering(sd, axis, state, command)
+  assert not first_ns(sd) and logged == [('confirmed', 0)]
+  for tick in range(11, 1000):  # ten seconds of the fault: nothing else turns it into a mismatch or a disengage
+    axis, state, command = drive(tick, authority_unavailable=True, **REFUSED)
+    assert_engaged_without_steering(sd, axis, state, command)
+  assert logged == [('confirmed', 0)]
+  axis, state, command = drive(1000)  # the camera recovers: the panda grants LAT again, steering returns by itself
+  axis, state, command = drive(1001)
+  assert state.enabled and axis.lateralActive and command.latActive and not critical(sd, axis)
+
+
+@pytest.mark.parametrize('later', range(1, BOUND + 1))
+def test_the_camera_shown_within_200_ms_of_the_refused_wire(later, logged):
+  # 07:43:33: the wire refused LAT at .012 and selfdrived saw it at .020; CAM_LKAS came at .022 (its carState .026)
+  stack, sd, cs, drive = harness()
+  with stack:
+    for tick in range(10, 10 + later):
+      axis, state, command = drive(tick, **REFUSED)
+      assert_engaged_without_steering(sd, axis, state, command)
+      assert first_ns(sd) == BASE + 10 * TICK
+    axis, state, command = drive(10 + later, authority_unavailable=True, **REFUSED)
+    assert_engaged_without_steering(sd, axis, state, command)
+    assert not first_ns(sd) and logged == [('confirmed', later * TICK)]
+    for tick in range(11 + later, 11 + later + 50):
+      axis, state, command = drive(tick, authority_unavailable=True, **REFUSED)
+      assert_engaged_without_steering(sd, axis, state, command)
+
+
+def test_never_shown_is_critical_200_ms_after_the_first_refused_wire(engaged, logged):
+  sd, cs, drive = engaged
+  for tick in range(10, 10 + BOUND + 1):  # 0..200 ms
+    axis, state, command = drive(tick, **REFUSED)
+    assert_engaged_without_steering(sd, axis, state, command)
+  axis, state, command = drive(11 + BOUND, **REFUSED)  # 210 ms: still unexplained
+  assert str(axis.faultReason) == 'critical' and EventName.controlsMismatch in sd.events.names
+  assert not state.enabled and not command.longActive and not command.latActive
+  assert command.cruiseControl.cancel  # today's cancel of the car's cruise
+  assert logged == [('unconfirmed', (BOUND + 1) * TICK)]
+
+
+def test_a_held_gas_postpones_the_bound_until_released(engaged):
+  sd, cs, drive = engaged
+  for tick in range(10, 36):
+    axis, _, _ = drive(tick, gas=tick >= 25, **REFUSED)
+    assert not critical(sd, axis), tick
+  axis, state, _ = drive(36, **REFUSED)
+  assert critical(sd, axis) and not state.enabled
+
+
+def test_lat_allowed_again_ends_the_episode_and_a_new_refusal_gets_a_fresh_bound(engaged):
+  sd, cs, drive = engaged
+  drive(10, **REFUSED)
+  assert first_ns(sd) == BASE + 10 * TICK
+  axis, state, command = drive(11)  # granted again before the camera showed anything
+  assert not first_ns(sd) and state.enabled and not critical(sd, axis)
+  for tick in range(12, 60):
+    axis, state, command = drive(tick)
+    assert axis.lateralActive and state.enabled
+  axis, state, command = drive(60, **REFUSED)
+  assert_engaged_without_steering(sd, axis, state, command)
+  assert first_ns(sd) == BASE + 60 * TICK
+
+
+GUARDS = ('long_denied_too', 'controls_allowed_0', 'serial_change', 'stale_wire', 'rx_invalid', 'heartbeat_lost',
+          'prior_absent', 'native_invalid')
+
+
+@pytest.mark.parametrize('guard', GUARDS)
+@pytest.mark.parametrize('shown', (False, True), ids=('no_camera', 'camera'))
+def test_any_other_refusal_stays_critical_at_once(guard, shown):
+  stack, sd, cs, drive = harness()
+  with stack:
+    now = BASE + 10 * TICK
+    kw = {**REFUSED, 'authority_unavailable': shown}
+    if guard == 'long_denied_too':
+      kw['long_allowed'] = False
+    elif guard == 'controls_allowed_0':
+      kw['panda_controls_allowed'] = False
+    elif guard == 'serial_change':
+      kw.update(lat_refused(panda_messages(sd, now, serial='another-panda', controls_allowed=True)))
+    elif guard == 'stale_wire':
+      kw.update(lat_refused(panda_messages(sd, now, observed=now - 210_000_000, controls_allowed=True)))
+    elif guard == 'rx_invalid':
+      kw['panda_fault'] = True
+    elif guard == 'heartbeat_lost':
+      kw.update(lat_refused(panda_messages(sd, now, heartbeat_lost=True, controls_allowed=True)))
+    elif guard == 'prior_absent':
+      sd.aol_published_input_native = None
+    elif guard == 'native_invalid':
+      kw['native_valid'] = False
+    axis, state, command = drive(10, **kw)
+    assert str(axis.faultReason) == 'critical' and not state.enabled, (guard, str(axis.faultReason), sd.events.names)
+    assert not command.latActive and not command.longActive
+    assert not first_ns(sd)
+
+
+def lat_refused(messages):
+  """panda_messages' wire (LONG withdrawn) turned into a LAT-only refusal: LAT denied, LONG allowed."""
+  from dataclasses import replace
+  from openpilot.starpilot.aol.wire import decode_safety, encode_safety
+  wire = messages['safety_message']
+  state = decode_safety(wire.aolSafetyWire)
+  wire.aolSafetyWire = encode_safety(replace(state, lateralAllowed=False, longitudinalAllowed=True))
+  return messages
+
+
+def test_the_stock_car_and_another_brand_stay_critical_with_the_flag():
+  stack, sd, cs, drive = harness(ti_re=False)  # param 0: no hooks for it, Dom's rules
+  with stack:
+    assert not sd.mazda_hooks.ti_re
+    axis, state, command = drive(10, allowed=False, panda_controls_allowed=False, authority_unavailable=True)
+    assert critical(sd, axis) and not state.enabled and not first_ns(sd)
+  case = fixture.IoniqAvailabilityTests(methodName='runTest')
+  from contextlib import ExitStack
+  from openpilot.common.prefix import OpenpilotPrefix
+  with ExitStack() as stack:
+    stack.callback(case.doCleanups)
+    stack.enter_context(OpenpilotPrefix())
+    sd, _, step = case._authority_callers(True)  # a GM Volt with always-on lateral
+    for tick in range(1, 10):
+      step(tick)
+    axis, state, command = step(10, allowed=False, authority_unavailable=True)
+    assert str(axis.faultReason) == 'critical' and not state.enabled
+    assert getattr(sd, 'mazda_hooks', None) is None and not first_ns(sd)
+
+
+@pytest.mark.parametrize('shown', (False, True), ids=('no_camera', 'camera'))
+def test_a_lateral_only_refusal_is_unchanged_no_alarm_either_way(shown):
+  # not engaged, the latch up, the car's cruise off: pcmDisable on every frame is a user disable, which masks lost
+  # permission (as on caa35bfac); card drops the latch at the refused wire and the cues speak (steer_status.py)
+  stack, sd, cs, drive = harness()
+  with stack:
+    cs.cruiseState.enabled = False
+    for tick in range(10, 40):
+      axis, state, command = drive(tick, native_request_long=False, long_allowed=False)
+    assert not state.enabled and axis.lateralActive and command.latActive
+    for tick in range(40, 100):
+      axis, state, command = drive(tick, native_request_long=False, long_allowed=False, authority_unavailable=shown,
+                                   **REFUSED)
+      assert EventName.controlsMismatch not in sd.events.names and str(axis.faultReason) != 'critical', tick
+    assert not first_ns(sd)
+
+
+def test_the_flag_pairs_with_the_carstate_selfdrived_steps_on():
+  hooks = MazdaSelfdrive(harness_cp(), NS(get_bool=lambda key: False))
+
+  class SM:
+    """selfdrived's SubMaster holding one starpilotCarState"""
+    def __init__(self, source, unavailable=True, valid=True, seen=True):
+      message = messaging.new_message('starpilotCarState', valid=valid, logMonoTime=source)
+      message.starpilotCarState.sourceCarStateMonoTime = source
+      message.starpilotCarState.lateralAuthorityUnavailable = unavailable
+      self.companion = message.as_reader().starpilotCarState
+      self.seen, self.valid = {'starpilotCarState': seen}, {'starpilotCarState': valid}
+
+    def __getitem__(self, service):
+      return self.companion
+
+  car = 50_000_000_000
+  assert hooks.camera_fault(SM(source=car), car)
+  assert hooks.camera_fault(SM(source=car - 30_000_000), car)       # its carState's companion, a step or two older
+  assert hooks.camera_fault(SM(source=car + 10_000_000), car)       # one carState newer than selfdrived's
+  assert not hooks.camera_fault(SM(source=car - 31_000_000), car)   # an older carState's: stale
+  assert not hooks.camera_fault(SM(source=car, valid=False), car)
+  assert not hooks.camera_fault(SM(source=car, seen=False), car)
+  assert not hooks.camera_fault(SM(source=car, unavailable=False), car)
+  assert not hooks.camera_fault(SM(source=car), 0)                  # no current carState
+  stock = MazdaSelfdrive(harness_cp(ti_re=False), NS(get_bool=lambda key: False))
+  assert not stock.ti_re and not stock.camera_fault(SM(source=car), car)
+
+
+def harness_cp(ti_re=True):
+  from openpilot.starpilot.aol.tests.test_mazda_ti_long_withdrawal import mazda_cp
+  return mazda_cp(ti_re=ti_re)
+
+
+@pytest.mark.parametrize('guard', ('main_off', 'reverse', 'can_invalid', 'not_engaged'))
+def test_the_excuse_needs_main_drive_valid_can_and_engagement(engaged, guard):
+  # through selfdrived these are other alerts or no LAT term at all; the excuse itself refuses them as well
+  sd, cs, drive = engaged
+  axis, state, command = drive(10, authority_unavailable=True, **REFUSED)
+  assert state.enabled
+  native = sd.aol_decision_native
+  car = structs.CarState(canValid=True, gearShifter=structs.CarState.GearShifter.drive, vEgo=20.)
+  car.cruiseState.available = True
+  sd.aol_published_input_native = native
+  now = int(native.observedMonoTime)
+  assert aol.lateral_withdrawal_excused(sd, car, native, now, camera=True)
+  if guard == 'main_off':
+    car.cruiseState.available = False
+  elif guard == 'reverse':
+    car.gearShifter = structs.CarState.GearShifter.reverse
+  elif guard == 'can_invalid':
+    car.canValid = False
+  elif guard == 'not_engaged':
+    sd.enabled = False
+  assert not aol.lateral_withdrawal_excused(sd, car, native, now, camera=True)

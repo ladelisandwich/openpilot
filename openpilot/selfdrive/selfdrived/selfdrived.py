@@ -2266,17 +2266,32 @@ class SelfdriveD:
       if getattr(self, '_mazda_long_withdrawal_first_ns', 0):  # set only by that excuse
         from openpilot.starpilot.car.mazda.aol import long_withdrawal_unconfirmed
         mazda_unconfirmed = long_withdrawal_unconfirmed(self, native, requested, now_ns)
+      # The Mazda TI_RE car's panda refuses its steering while the car's own camera reports a fault: a LAT-only denial
+      # the camera explains is not lost permission while engaged; unexplained after 200 ms it is (critical).
+      mazda_lat_excused = mazda_lat_unconfirmed = False
+      if self.mazda_hooks is not None and self.mazda_hooks.ti_re:
+        mazda_lat_denied = bool(native is not None and previous.lateral_active and requested.desired_lateral and
+                                native.requestedLateral and not native.lateralAllowed and not driver_override and
+                                not CS.steeringPressed and not self.events.contains(ET.OVERRIDE_LATERAL))
+        if mazda_lat_denied or getattr(self, '_mazda_lat_withdrawal_first_ns', 0):
+          from openpilot.starpilot.car.mazda.aol import lateral_withdrawal_excused, lateral_withdrawal_unconfirmed
+          camera = self.mazda_hooks.camera_fault(self.sm, self.aol_car_state_log_ns)
+          if getattr(self, '_mazda_lat_withdrawal_first_ns', 0):
+            mazda_lat_unconfirmed = lateral_withdrawal_unconfirmed(self, native, requested, now_ns, camera=camera,
+                                                                   v_ego=CS.vEgo)
+          if mazda_lat_denied:
+            mazda_lat_excused = lateral_withdrawal_excused(self, CS, native, now_ns, camera=camera)
       from openpilot.starpilot.car.hyundai.aol import expected_stopped_lateral_denial
       stopped_lateral_withdrawal = bool(source_current and requested.desired_lateral and
         expected_stopped_lateral_denial(self.CP, CS, native, sm=self.sm,
           axis_session_id=self.aol_session_id, now_ns=now_ns))
       lost_permission = bool(lost_honda_lateral_grant or native is not None and not driver_override and (
         previous.lateral_active and requested.desired_lateral and native.requestedLateral and
-        not native.lateralAllowed and not stopped_lateral_withdrawal and
+        not native.lateralAllowed and not stopped_lateral_withdrawal and not mazda_lat_excused and
         not CS.steeringPressed and not self.events.contains(ET.OVERRIDE_LATERAL) or
         previous.longitudinal_active and requested.desired_longitudinal and native.requestedLongitudinal and
         not native.longitudinalAllowed and not ordinary_long_withdrawal and
-        not self.events.contains(ET.OVERRIDE_LONGITUDINAL) or mazda_unconfirmed))
+        not self.events.contains(ET.OVERRIDE_LONGITUDINAL) or mazda_unconfirmed or mazda_lat_unconfirmed))
       if not hasattr(self, 'aol_transport_pause'):
         self.aol_transport_pause = TransportPause(self.CP, self.aol_session_id)
       pause, upgraded = self.aol_transport_pause.observe(

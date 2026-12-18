@@ -20,6 +20,7 @@ from opendbc.car.mazda.stock_aol import (TI_RE_LAT_ONLY_PAUSE_MPS, TI_RE_LAT_ONL
 from openpilot.cereal import log
 from openpilot.selfdrive.selfdrived.events import ET, Alert, AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
 from openpilot.starpilot.aol.intent import ButtonType
+from openpilot.starpilot.aol.runtime import INTENT_MAX_AGE_NS
 from openpilot.starpilot.car.mazda.hybrid_buttons import HornBookmarks, mazda_hybrid_buttons_active, planner_experimental
 
 EventName = log.OnroadEvent.EventName
@@ -61,6 +62,8 @@ class MazdaSelfdrive:
     self.aol_cue = AolCues() if ti_re_qualified(CP, marked_only=True) else None
     self.lateral_only_gate = LateralOnlyGate() if ti_re_qualified(CP, marked_only=True) else None
     self.parked_off = ParkedOffTail() if ti_re_qualified(CP, marked_only=True) else None
+    # the same car: the car camera's fault explains a steering refusal (camera_fault)
+    self.ti_re = ti_re_qualified(CP, marked_only=True)
     self.refresh(params)
 
   def refresh(self, params) -> None:
@@ -89,6 +92,15 @@ class MazdaSelfdrive:
       return alerts
     held = self.lateral_only_gate is not None and self.lateral_only_gate.paused
     return self.aol_cue.update(alerts, clear_event_types, held=held, **kwargs)
+
+  def camera_fault(self, sm, car_state_ns: int) -> bool:
+    """The car camera's fault as card published it for this carState (starpilotCarState.lateralAuthorityUnavailable,
+    opendbc mazda carstate.camera_fault): a valid companion within 30 ms of selfdrived's carState. TI_RE only."""
+    if not self.ti_re or not car_state_ns or not sm.seen['starpilotCarState'] or not sm.valid['starpilotCarState']:
+      return False
+    companion = sm['starpilotCarState']
+    return bool(abs(companion.sourceCarStateMonoTime - car_state_ns) <= INTENT_MAX_AGE_NS and
+                companion.lateralAuthorityUnavailable)
 
   def parked_off_events(self, events, CS, sm, *, enabled: bool, now_ns: int) -> bool:
     """selfdrived.step, right after update_events: drop the CAN-loss events while the car is switched off in P (the
