@@ -147,9 +147,12 @@ ran before.
   denied LAT alone (LONG allowed or not requested), controls_allowed holds in its wire and in pandaStates, the transport is
   healthy and configured, it is the panda that granted the last published active step, MAIN on, D, CAN valid, and the
   camera's fault is shown by the companion paired within 30 ms with selfdrived's carState: at the refused step, or within
-  200 ms of the first refused wire. Unexplained after 200 ms: critical as before (a held pedal postpones it, as R2). After
-  an excused step openpilot stays engaged on gas and brake (no cancel), steering off, and keeps asking for steering, which
-  returns by itself when the camera recovers. selfdrived logs `mazdaCameraLateral` (`confirmed` / `unconfirmed`, afterMs).
+  200 ms of the first refused wire. Unexplained after 200 ms: critical as before (a held pedal postpones it, as R2). An
+  unexplained refusal that ended with LAT granted again leaves 10 s in which the next unexplained one is critical at once,
+  so a refusal that comes and goes faster than the bound cannot dodge it (steering that keeps coming back would not reach
+  the warning's 0.5 s either). After an excused step openpilot stays engaged on gas and brake (no cancel), steering off,
+  and keeps asking for steering, which returns by itself when the camera recovers. selfdrived logs `mazdaCameraLateral`
+  (`confirmed` / `unconfirmed` / `repeated`, afterMs).
 - **Engaged without steering is never silent** (S3, `starpilot/car/mazda/steer_status.py`, from `MazdaSelfdrive.aol_cues`).
   Engaged, lateral wanted and not active for 0.5 s, or at once when steering active within 1 s goes with the camera's
   fault shown: orange "Steering Unavailable / Car Camera: Take the Wheel" ("Take the Wheel" without the camera; the camera
@@ -168,6 +171,7 @@ ran before.
 | What | Where | Value |
 |---|---|---|
 | LAT refusal excused until the camera's fault is shown | `aol.LAT_WITHDRAWAL_CONFIRM_NS` | 200 ms |
+| After an unexplained refusal granted again, the next unexplained one is critical at once for | `aol.LAT_WITHDRAWAL_REPEAT_NS` | 10 s |
 | The companion paired with selfdrived's carState | `runtime.INTENT_MAX_AGE_NS` (`MazdaSelfdrive.camera_fault`) | 30 ms |
 | CAM_LANEINFO counts while this fresh | `values.CarControllerParams.CAM_LANEINFO_FRESH_T` | 1.5 s |
 | Warning after / at once if steering was on within / sound and dash warning / On cue after | `steer_status.STEER_UNAVAILABLE_NS`, `STEER_LOSS_RECENT_NS`, `STEER_WARNING_SOUND_NS`, `STEER_ON_AFTER_NS` | 0.5 / 1.0 / 2.0 / 1.0 s |
@@ -194,6 +198,11 @@ ran before.
   back at 07:41:57.8, "Steering Assist On" 07:41:58.826; the Off cue at 07:42:24.115 after the disengage chime; the warning
   at 07:43:33.016 instead of the mismatch; 07:43:52.346 to the CANCEL at 07:44:33.227; "Steering Assist Available"
   07:45:04.426. Nothing else new. (After 07:43:33.295 the logged world is the device's: its CANCEL dropped the cruise.)
+  `replays_recheck.sh`: the same runs of this build after the 10 s repeat rule print the same.
+- `cardflag/run.sh` (the real card of this build over 50--0..4, 10, 11; `card_flag_windows.py`): lateralAuthorityUnavailable
+  published 07:40:37.993-07:41:57.726, 07:43:33.006-07:45:03.426 and 07:51:18.226-07:52:00.306, 3-4 ms after the
+  CAM_LANEINFO ERR_BIT onset and the CAM_LKAS ERR_BIT_1 clear, the same windows as sd_replay_sf's reconstruction; every
+  carState had its companion with the same stamp.
 - `equiv.sh` (inv-cpu/bench.py record and compare, whole segments, AOL on; `equiv/compare.txt`): routes 51 and 52 and
   50--5..17: selfdrived 0 differing frames; card's starpilotCarState identical and carOutput different only in
   actuatorsOutput.longControlState (off while MRCC drives engaged); sendcan identical except 6-12 frames on 50--5/7/8/9:
@@ -207,6 +216,11 @@ ran before.
   (`instr_summary_aa.txt`). Counted directly: the steering status adds 4,400-5,100 instructions to selfdrived's alert step
   (a frame is about 4.0 M; `aol_cues_instr.txt`); controlsd's carOutput check about 12,700 per frame while openpilot's
   longitudinal is active (0.42 % of a 3.0 M frame; nothing otherwise and on other cars; `controlsd_hook_instr.txt`).
+  Per frame in us (`cpu/rank_sf.sh`, integrate/rank.sh, 3 reps, 2000 frames, pinned, minimum; caa35bfac in x86-cand-final
+  and in x86-sf-base, the same code twice, against this build): card 735 / 732 / 732 (45--8), 727 / 733 / 735 (4f--3),
+  762 / 763 / 759 (41--6 lateral-only); selfdrived 565 / 570 / 571, 562 / 564 / 564, 619 / 622 / 623. This build is
+  within 2 us of the copy made the same way; the two copies of caa35bfac differ by up to 6 us.
+- `per_commit_tests.sh`: each commit of the build checked out alone passes its own planned groups.
 
 **Deviations from the owner's ask, said plainly.**
 - A refusal the camera does not explain within 200 ms is still the red TAKE CONTROL / Controls Mismatch with the cruise
@@ -277,6 +291,9 @@ CONTROL still means a real fault: steer, and do not press CANCEL twice (the seco
   rewrite: that merge is manual. Its Off cue text ("Cycle MAIN or press SET") goes into `steer_status.REARM_HINT` too.
 - controlsd's carOutput read costs about 12,700 instructions per engaged frame on the PC (two pycapnp field reads), about
   0.4 % of a controlsd frame; pycapnp's `_get` would halve it but is a private API, not used in a control loop here.
+- R2's LONG excuse (December) ends its episode when LONG is granted again and has no repeat rule, unlike the LAT one here.
+- Dom's full AOL suite ran on this build before the 10 s repeat rule (the 28 baseline reds, `sf/aolfull.*`); after it,
+  the Mazda cases (aol-mazda) and the other planned groups.
 
 
 ## The December build: always-on lateral whenever MAIN is on, half the AOL CPU, the radar emulation fixes (2026-12-15)
