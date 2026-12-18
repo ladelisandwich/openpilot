@@ -99,13 +99,25 @@ def test_never_shown_is_critical_200_ms_after_the_first_refused_wire(engaged, lo
   assert logged == [('unconfirmed', (BOUND + 1) * TICK)]
 
 
-def test_a_held_gas_postpones_the_bound_until_released(engaged):
+def test_a_held_gas_postpones_the_bound_until_released(engaged, logged):
   sd, cs, drive = engaged
   for tick in range(10, 36):
     axis, _, _ = drive(tick, gas=tick >= 25, **REFUSED)
     assert not critical(sd, axis), tick
   axis, state, _ = drive(36, **REFUSED)
   assert critical(sd, axis) and not state.enabled
+  assert logged == [('unconfirmed', (BOUND + 1) * TICK)]  # once, though the bound ran out 5 steps before the release
+
+
+def test_a_refusal_granted_again_inside_the_bound_leaves_a_log_line(logged):
+  # an unexplained 150 ms refusal granted again before the bound: no alarm and no alert (steer_status waits 0.5 s), but
+  # one regranted line for the post-drive scans; it left no trace at all before
+  stack, sd, cs, drive = harness()
+  with stack:
+    for tick in range(10, 60):
+      axis, state, command = drive(tick, **(REFUSED if tick < 25 else {}))
+      assert not critical(sd, axis) and state.enabled and str(state.alertText1) == '', tick
+    assert axis.lateralActive and logged == [('regranted', 15 * TICK)]
 
 
 # One step inside the wait that makes LAT momentarily not requested (selfdrived's desired_lateral, the wire's request
@@ -153,7 +165,7 @@ def test_a_longer_pause_inside_the_wait_is_decided_when_lat_is_requested_again(g
     axis, state, command = drive(211, **({} if granted else REFUSED))
     if granted:  # the refusal is gone: steering resumes, the episode is over (remembered for the repeat rule)
       assert not critical(sd, axis) and state.enabled and axis.lateralActive and command.latActive
-      assert not first_ns(sd) and logged == []
+      assert not first_ns(sd) and logged == [('regranted', 201 * TICK)]
     else:        # still refused, still unexplained, long past the bound: critical at once
       assert critical(sd, axis) and not state.enabled and command.cruiseControl.cancel
       assert logged == [('unconfirmed', 201 * TICK)]
@@ -201,7 +213,7 @@ def test_lat_allowed_again_ends_the_episode_and_the_same_refusal_again_is_critic
     axis, state, command = drive(60, **REFUSED)
     assert str(axis.faultReason) == 'critical' and EventName.controlsMismatch in sd.events.names
     assert not state.enabled and not command.latActive and command.cruiseControl.cancel  # as on caa35bfac
-    assert not first_ns(sd) and logged == [('repeated', 49 * TICK)]
+    assert not first_ns(sd) and logged == [('regranted', TICK), ('repeated', 49 * TICK)]
 
 
 def test_after_10_s_a_new_refusal_gets_a_fresh_bound_and_the_camera_is_excused_any_time():

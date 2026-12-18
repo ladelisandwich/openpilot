@@ -107,6 +107,9 @@ LAT_WITHDRAWAL_REPEAT_NS = 10_000_000_000
 
 
 def _lateral_withdrawal_log(sd, stage, after_ns, v_ego):
+  """Once per episode, for the post-drive scans: confirmed (the camera explained it; afterMs from the first refused
+  wire), unconfirmed (critical at the bound), regranted (LAT granted again before the camera explained it, which arms
+  the repeat rule), repeated (critical at once under the repeat rule; afterMs since the grant came back)."""
   cloudlog.event('mazdaCameraLateral', stage=stage, afterMs=round(after_ns * 1e-6), vEgo=round(float(v_ego), 2))
 
 
@@ -171,6 +174,7 @@ def lateral_withdrawal_unconfirmed(sd, native, requested, now_ns, *, camera, v_e
   if native is not None and native.lateralAllowed:  # the panda grants LAT only while it is requested
     if not camera:
       sd._mazda_lat_withdrawal_regranted_ns = now_ns
+      _lateral_withdrawal_log(sd, 'regranted', now_ns - first, v_ego)  # a short unexplained refusal leaves a trace
     sd._mazda_lat_withdrawal_first_ns = 0
     return False
   if camera:
