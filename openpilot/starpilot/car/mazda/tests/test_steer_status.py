@@ -84,7 +84,7 @@ class Drive:
   def __init__(self, cp=None):
     self.hooks = MazdaSelfdrive(cp if cp is not None else ti_re(), Params())
     self.am, self.frame, self.now = AlertManager(), 0, 10_000_000_000
-    self.log = []  # (t_s, text1, text2, sound, status, visual, priority, alert_type)
+    self.log = []  # (t_s, text1, text2, sound, status, visual, priority, alert_type, size)
     self.camera = False
 
   def step(self, *, enabled=False, active=False, armed=True, desired=None, main=True, gear='drive', can_valid=True,
@@ -110,7 +110,7 @@ class Drive:
       self.am.process_alerts(self.frame, clear)
       a = self.am.current_alert
       self.log.append((round((self.now - 10_000_000_000) / 1e9, 2), a.alert_text_1, a.alert_text_2, a.audible_alert,
-                       a.alert_status, a.visual_alert, a.priority, a.alert_type))
+                       a.alert_status, a.visual_alert, a.priority, a.alert_type, a.alert_size))
     return self.am.current_alert
 
   def texts(self, since=0):
@@ -454,11 +454,12 @@ def test_ti_dropout_while_engaged_warns_once_then_says_steering_resumed():
   assert d.texts() == [TI_WARNING, ('Steering Resumed', '')]
   shown = first(d, TI_TYPE)
   assert shown - start == 50                                          # +0.50 s, not +0.49 s
+  # both lines on screen throughout (AlertSize.mid: a small alert would drop "Torque Interceptor Fault: Keep Hands On")
   for e in d.log[shown:shown + 200]:                                  # 2.00 s: Priority.MID, warningSoft, steer-required
-    assert (e[1:3], e[3], e[4], e[5], e[6]) == (TI_WARNING, AudibleAlert.warningSoft, AlertStatus.userPrompt,
-                                                VisualAlert.steerRequired, Priority.MID)
+    assert (e[1:3], e[3], e[4], e[5], e[6], e[8]) == (TI_WARNING, AudibleAlert.warningSoft, AlertStatus.userPrompt,
+                                                      VisualAlert.steerRequired, Priority.MID, AlertSize.mid)
   for e in d.log[shown + 200:end + 100]:                              # then LOWER and silent, held 0.99 s after the fault
-    assert (e[7], e[3], e[5], e[6]) == (TI_TYPE, AudibleAlert.none, VisualAlert.none, Priority.LOWER)
+    assert (e[7], e[3], e[5], e[6], e[8]) == (TI_TYPE, AudibleAlert.none, VisualAlert.none, Priority.LOWER, AlertSize.mid)
   resumed = d.log[end + 100]                                          # +1.00 s after the TI runs again
   assert (resumed[1:3], resumed[3], resumed[4], resumed[6], resumed[7]) == \
          (('Steering Resumed', ''), AudibleAlert.prompt, AlertStatus.normal, Priority.LOW, TI_RESUMED_TYPE)
@@ -497,7 +498,7 @@ def test_turn_exceeds_steering_limit_shows_over_it_after_its_sound():
   assert d.log[shown + 200][7] == 'steerSaturated/warning'
 
 
-def test_lateral_only_gets_the_same_warning_and_a_brake_adds_only_its_chime():
+def test_lateral_only_gets_the_same_warning_and_a_brake_chimes_over_it():
   # route 00000028 (October, under MRCC) and 47--6 (12-12): after the driver's brake, lateral-only steering with a lane
   # change while the TI was down, and nothing said
   d = Drive()
@@ -508,13 +509,28 @@ def test_lateral_only_gets_the_same_warning_and_a_brake_adds_only_its_chime():
   assert d.texts(start) == [TI_WARNING, ('Steering Resumed', '')]       # the latch is up: no second line
   assert first(d, TI_TYPE) - start == 50 and d.log[first(d, TI_TYPE)][3] == AudibleAlert.warningSoft
   assert d.log[first(d, TI_RESUMED_TYPE)][3] == AudibleAlert.prompt and d.sounds(AudibleAlert.warningSoft) == 1
-  # an engaged dropout, then the brake inside it: the disengage chime, the warning goes on, no second warning sound
+  # an engaged dropout, then the brake after the warning's sound: the disengage chime, the warning goes on, no second
+  # warning sound
   d = Drive()
   steer(d, 2)
   steer(d, 5, ti=True)
   assert steer(d, 0.01, ti=True, enabled=False, alerts=[DISENGAGE]).audible_alert == AudibleAlert.disengage
   steer(d, 10, ti=True, enabled=False)
   assert d.log[-1][7] == TI_TYPE and d.sounds(AudibleAlert.warningSoft) == 1 and d.sounds(AudibleAlert.disengage) == 1
+  # the brake inside the warning's first 2 s (a known gap, HANDOFF): the disengage chime for its 0.2 s, then the warning's
+  # sound again until its 2 s are up. The 52--18 what-if replay (a dropout injected at 12:41:25.0): the brake at
+  # 12:41:27.203, the chime to 27.412, the warning's sound again to 27.512
+  d = Drive()
+  steer(d, 2)
+  start = len(d.log)
+  steer(d, 1.5, ti=True)                                               # the warning from +0.5 s, its sound to +2.5 s
+  brake = len(d.log)
+  steer(d, 0.01, ti=True, enabled=False, events=[EventName.pedalPressed], alerts=[DISENGAGE])  # the event with its alert
+  steer(d, 3, ti=True, enabled=False)
+  assert all(e[7] == DISENGAGE.alert_type for e in d.log[brake:brake + 21])
+  assert all(e[7] == TI_TYPE and e[3] == AudibleAlert.warningSoft for e in d.log[brake + 21:start + 250])
+  assert all(e[7] == TI_TYPE and e[3] == AudibleAlert.none for e in d.log[start + 250:])
+  assert d.sounds(AudibleAlert.warningSoft) == 2 and d.sounds(AudibleAlert.disengage) == 1
 
 
 def test_no_ti_warning_for_a_short_fault_without_steering_or_with_steering_withdrawn():
@@ -522,7 +538,7 @@ def test_no_ti_warning_for_a_short_fault_without_steering_or_with_steering_withd
   steer(d, 2)
   steer(d, 0.49, ti=True)                                              # shorter than the debounce
   steer(d, 2)
-  steer(d, 0.01, ti=True)                                              # one frame (42--12 flashed 19 ms without one)
+  steer(d, 0.01, ti=True)                                              # one frame (none logged while steering: insurance)
   steer(d, 2)
   for _ in range(20):                                                  # lateral flickering inside the debounce
     steer(d, 0.4, ti=True)
@@ -555,6 +571,19 @@ def test_route_99_retrips_keep_the_episode_and_later_ones_start_a_new_one():
     d, _ = drive(back)
     assert d.texts() == [TI_WARNING] and all(e[7] == TI_TYPE for e in d.log[first(d, TI_TYPE):])  # held through it
     assert d.sounds(AudibleAlert.warningSoft) == 1 and d.sounds(AudibleAlert.prompt) == 0
+  # both short returns in one episode: each re-trip restarts the 1 s hold, so one sound and one "Steering Resumed",
+  # 1.00 s after the last return
+  d = Drive()
+  steer(d, 2)
+  steer(d, 31, ti=True)
+  steer(d, 0.144)
+  steer(d, 20, ti=True)
+  steer(d, 0.584)
+  steer(d, 20, ti=True)
+  end = len(d.log)
+  steer(d, 3)
+  assert d.texts() == [TI_WARNING, ('Steering Resumed', '')] and all(e[7] == TI_TYPE for e in d.log[first(d, TI_TYPE):end])
+  assert d.sounds(AudibleAlert.warningSoft) == 1 and first(d, TI_RESUMED_TYPE) - end == 100
   for back in (1.317, 3.611):
     d, again = drive(back)
     assert d.texts() == [TI_WARNING, ('Steering Resumed', ''), TI_WARNING]
@@ -570,11 +599,13 @@ def test_a_ti_that_stays_off_sounds_once():
   steer(d, 60, ti=True)                                                # engaged
   steer(d, 0.01, ti=True, enabled=False, alerts=[DISENGAGE])           # the brake: lateral-only
   steer(d, 30, ti=True, enabled=False)
-  back = []
+  back, idle = [], []                                                  # idle: the steps openpilot does not steer
   for _ in range(3):
+    idle.append(len(d.log))
     d.step(armed=True, active=False, ti=True, seconds=30)              # a stop: lateral-only paused
     back.append(len(d.log))
     steer(d, 60, ti=True, enabled=False)                               # pulling away
+  idle.append(len(d.log))
   d.step(armed=False, active=False, main=False, ti=True, seconds=30)   # MAIN off
   d.step(armed=True, active=False, ti=True, seconds=0.2)               # MAIN on, the panda grants ~0.2 s later
   back.append(len(d.log))
@@ -583,6 +614,8 @@ def test_a_ti_that_stays_off_sounds_once():
   steer(d, 240, ti=True)
   assert d.sounds(AudibleAlert.warningSoft) == 1
   assert all(d.log[i][7] == TI_TYPE and d.log[i][3] == AudibleAlert.none for i in back)  # back on the first steering frame
+  # retired from the first step openpilot does not steer, the episode still open: never shown while nothing steers
+  assert not any(d.log[i][7] == TI_TYPE for a, b in zip(idle, back, strict=True) for i in range(a, b))
   assert d.log[-1][7] == TI_TYPE and 'Steering Resumed' not in [t1 for t1, _ in d.texts()]
 
 
@@ -603,6 +636,18 @@ def test_an_engagement_during_a_fault_chimes_first_then_warns():
   assert steer(d, 0.01, ti=True, alerts=[ENGAGE]).audible_alert == AudibleAlert.engage
   steer(d, 5, ti=True)
   assert d.log[-1][7] == TI_TYPE and d.sounds(AudibleAlert.warningSoft) == 1
+  # the engagement inside the warning's first 2 s (a known gap, HANDOFF): the engage chime for its 0.2 s, then the
+  # warning's sound again until its 2 s are up
+  d = Drive()
+  lateral_only(d)
+  start = len(d.log)
+  steer(d, 1.5, ti=True, enabled=False)                                # the warning from +0.5 s, its sound to +2.5 s
+  engage = len(d.log)
+  assert steer(d, 0.01, ti=True, events=[EventName.buttonEnable], alerts=[ENGAGE]).audible_alert == AudibleAlert.engage
+  steer(d, 3, ti=True)
+  assert all(e[7] == ENGAGE.alert_type for e in d.log[engage:engage + 21])
+  assert all(e[7] == TI_TYPE and e[3] == AudibleAlert.warningSoft for e in d.log[engage + 21:start + 250])
+  assert d.log[-1][7] == TI_TYPE and d.sounds(AudibleAlert.warningSoft, start) == 2
 
 
 def test_camera_and_ti_faults_together():
