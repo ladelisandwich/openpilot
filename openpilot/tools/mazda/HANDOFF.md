@@ -161,7 +161,9 @@ ran before.
   openpilot stays engaged on gas and brake (no cancel), steering off, and keeps asking for steering, which returns by
   itself when the camera recovers. selfdrived logs `mazdaCameraLateral` once per episode (`confirmed` / `unconfirmed` /
   `regranted` / `repeated`, afterMs, vEgo).
-- **Engaged without steering is never silent** (S3, `starpilot/car/mazda/steer_status.py`, from `MazdaSelfdrive.aol_cues`).
+- **Engaged without steering is never silent when openpilot knows it is not steering** (the panda refuses it; a Torque
+  Interceptor dropout is not covered, see known gaps) (S3, `starpilot/car/mazda/steer_status.py`, from
+  `MazdaSelfdrive.aol_cues`).
   Engaged, lateral wanted and not active for 0.5 s, or at once when steering active within 1 s goes with the camera's
   fault shown: orange "Steering Unavailable / Car Camera: Take the Wheel" ("Take the Wheel" without the camera; the camera
   text holds 1 s past the fault, so it does not flick just before steering returns), Priority.MID, warningSoft and the
@@ -264,11 +266,13 @@ ran before.
 - In lateral-only the camera's fault gives a chime cue, not the persistent warning (gas and brake are not engaged).
 - The warning sounds (warningSoft, the dash's steer-required) for 2 s: steering is gone at highway speed. It waits 0.5 s
   except for a camera loss of active steering (normal engagements are acknowledged within 99 ms; the engage chime first).
-- A takeover held back 3 s stays blocked until the wish ends: Experimental chosen during the camera's fault (or within
-  about 10 s of the car camera starting) stays on MRCC until chosen again, the gas held about a second, or more than 2 s
-  disengaged; then the switch happens by itself at the next chance (e.g. right after the gas is released). Meanwhile the
-  screen keeps "ACC - Experimental" (the planner follows the choice, `hybrid_buttons.py`): only the solid icon says the
-  car's radar drives.
+- A takeover held back 3 s stays blocked until the wish ends: Experimental chosen during the camera's fault, for about
+  10 s after it clears, or within about 16 s of starting the car (the camera's start-up flag lasts about 6 s, then the
+  FSC gate needs 10 s of clean frames; also a CAN fault or no stock radar seen) stays on MRCC until chosen again, the gas
+  held about a second, or more than 2 s disengaged; then the switch happens by itself at the next chance (e.g. right
+  after the gas is released). Meanwhile the screen keeps "ACC - Experimental" (the planner follows the choice,
+  `hybrid_buttons.py`): only the solid icon says the car's radar drives, and MRCC does not stop for red lights or stop
+  signs whatever the screen says.
 - New cues the owner did not list: the refused startup arm or MAIN press names the camera; an Off cue at a disengage after
   the latch was lost while engaged (that is steering-only switching off, which was silent at 07:42:23). At most one each
   per camera episode.
@@ -302,8 +306,14 @@ ran before.
   announce returning torque at once, or require a re-engage after an excused loss (today steering returns by itself,
   "Steering Resumed" 1 s later); no Resumed cue when soundd's engage chime already marked the return (an engagement that
   began in the fault: two sounds, 07:41:57.821 and 07:41:58.826); a one-time "Experimental Unavailable / Car Camera" cue
-  at a blocked takeover; the repeat memory to the end of the engagement instead of 10 s; confirm the excuse on CAM_LKAS
-  ERR_BIT_1 alone (the bit the panda reads; LANEINFO only adds the 19-50 ms lead).
+  at a blocked takeover, or let the held-back takeover start once the gate opens (with S1a a late takeover no longer
+  brakes); the repeat memory to the end of the engagement instead of 10 s; confirm the excuse on CAM_LKAS ERR_BIT_1
+  alone (the bit the panda reads; LANEINFO only adds the 19-50 ms lead). The final safety judge recommends the warning's
+  sound until the hands are seen: a hands-off driver at 71 mph now gets 2 s of warningSoft where caa35bfac gave the red
+  alarm.
+- A warning for a Torque Interceptor dropout while engaged (known gaps), and whether it should also disengage.
+- The first cold morning in Experimental: whether the car's cruise keeps the emulated cruise through a camera fault, and
+  how openpilot's camera-only longitudinal behaves while the radar is silenced (never driven).
 
 **The judges' fixes** (three judges: safety and logic, real-world driving, measurement; no requirement rejected; one
 commit each, with tests that fail without it):
@@ -319,6 +329,19 @@ commit each, with tests that fail without it):
 - This section's corrections: what the excuse can miss, what clears a blocked takeover, the warning's priority, when the
   Off and Available cues come, the CPU figures against real frames.
 
+**The final judges** (safety and logic; a real-world ride-along) approved b58223512 with no blocker, each in its own x86
+copy (`logs/tools/sf-final-safety-1/`, `sf-final-realworld-1/`): `verify.py check` over the range, the ELF and compiled
+checks, 13 linear commits on caa35bfac with no panda, opendbc safety, pandad, cereal or capnp change; `verify.py test
+--all`, all 23 groups; Dom's full AOL suite (the 28 baseline reds only); a 193-case sweep of the camera excuse (8
+transient kinds x 7 positions x 3 lengths, alternating, the repeat window, a stale wait: every persisting unexplained
+refusal critical by the first LAT-requested refused step at or after 210 ms; 97 of its 180 transient cases fail with
+c299732b1's aol.py); the route-50 replays and the 4f--6 / route-52 takeover replays byte- or cycle-identical to the
+fixer's; selfdrived of caa35bfac against this build on 52--11, 4f--6, 45--5 and 50--12, 0 differing frames. Their
+corrections to the driver notes are in above; what they found is in the known gaps (a TI dropout while engaged is still
+silent; a refusal the camera explained that persists for another reason; a logging nit). A last spot check on the PC
+(`logs/tools/fd-mine/sf-check/`): 07:43:33, 07:51:18 and the negative control identical to the fixer's, the 4f--6
+takeover 0 of 1000 cycles different from the builder's (lowest -0.197 m/s^2, never -2000).
+
 **What the driver will notice.** On a normal day nothing new (routes 51 and 52 and the December segments replay with no
 new alert). On a morning when the car's own windshield camera faults:
 - At the start, if the camera is already faulted when steering-only would arm (route 50: about 8 s into the fault):
@@ -329,13 +352,17 @@ new alert). On a morning when the car's own windshield camera faults:
   the Wheel" with 2 s of the soft warning sound and the dash's steer-required. It stays on screen, silent, while gas and
   brake work: you steer.
 - A fault while it steers: the same orange warning at once, no red alarm, no cruise cancel, MRCC or openpilot keeps gas
-  and brake, provided the car's camera reports its fault within 0.2 s of the panda's refusal (it did within about 10 ms
-  at both route-50 onsets); otherwise it is the red alarm as before. Replayed up to the moment the logged drive diverged
+  and brake, provided the car camera's fault reaches openpilot within 0.2 s of the panda's refusal (at both route-50
+  onsets it came first: about 10 ms before at 07:43:33 and about 90 ms before at 07:51:18; from CAM_LKAS alone it would
+  have come just after, still inside 0.2 s); otherwise it is the red alarm as before. Replayed up to the moment the logged drive diverged
   (the device's own CANCEL); the 40-90 s after are inferred from the 41 s MRCC engagement at 07:43:51-07:44:33, and
   there is no drive data for emulation through a fault.
-- When the camera recovers, steering comes back by itself: the orange warning goes at that moment and you may feel the
-  wheel being taken (if you engaged during the fault, the engage chime too); 1 s later "Steering Resumed / Brake or
-  CANCEL Ends Steering". Keep your hands on the wheel during the warning. Replayed for an engagement made inside the
+- When the camera recovers while you are still engaged, steering comes back by itself: the orange warning goes at that
+  moment and you may feel the wheel being taken (if you engaged during the fault, the engage chime too); 1 s later
+  "Steering Resumed / Brake or CANCEL Ends Steering" (the second line while the always-on latch is down: after any fault
+  during which the car went above about 7 mph, so every route-50 case; below that, "Steering Resumed" alone). After a
+  disengage during the fault, steering-only stays off until SET or a MAIN cycle while moving (the Available cue says
+  so). Keep your hands on the wheel during the warning. Replayed for an engagement made inside the
   fault (07:41:57.8 / 07:41:58.826); for a fault that starts while steering this is expected, not replayed.
 - After such an engagement the next brake or CANCEL ends steering too, and says "Steering Assist Off / Cycle MAIN while
   moving, or press SET" if it was steering within the 2 s before ("Car Camera Unavailable" as the second line while the
@@ -343,15 +370,19 @@ new alert). On a morning when the car's own windshield camera faults:
   comes 1 s after the camera recovers.
 - Experimental by the distance+ long press while engaged no longer brakes on its own: it starts from the car radar's
   last command and blends over 1.5 s into openpilot's plan, which still brakes for a lead (replays: +0.08 then about
-  -0.2 m/s^2 on 4f--6, as low as -0.48 on the route-52 what-if). In a camera fault, or within about 10 s of the car
-  camera starting, the icon pulses up to 3 s and then stays solid on the car's radar while the screen keeps "ACC -
-  Experimental", your choice: trust the solid icon. It stays on MRCC until you choose again, hold the gas about a
-  second, or stay disengaged more than 2 s (a quicker re-engage keeps it on MRCC); then it switches by itself at the next
-  chance, for example when you release the gas.
+  -0.2 m/s^2 on 4f--6, as low as -0.48 on the route-52 what-if). During a camera fault, for about 10 s after it clears,
+  or within about 16 s of starting the car (so also on a normal morning with Experimental left on from the last drive,
+  for an engagement in those first seconds), the icon pulses up to 3 s and then stays solid on the car's radar while the
+  screen keeps "ACC - Experimental", your choice: trust the solid icon. The car's radar cruise then drives and does not
+  stop for red lights or stop signs. It stays on MRCC until you choose again, hold the gas about a second, or stay
+  disengaged more than 2 s (a quicker re-engage keeps it on MRCC); then it switches by itself at the next chance, for
+  example when you release the gas.
 - A red TAKE CONTROL still means a real fault: steer, and do not press CANCEL twice (the second press switches MAIN off).
   For a steering refusal the camera does not explain it now comes up to 0.2 s later (at once if one came and went in the
-  10 s before; if you had paused steering, when steering is asked for again); a single one shorter than 0.2 s raises
-  nothing and is only logged.
+  10 s before; if you had paused steering, when steering is asked for again; with the gas held, when you release it,
+  the orange "Take the Wheel" showing after 0.5 s meanwhile; if another soft disable is already running, e.g.
+  calibration, its own orange TAKE CONTROL IMMEDIATELY comes first; a brake or CANCEL inside those 0.2 s gives only the
+  disengage chime, inferred); a single one shorter than 0.2 s raises nothing and is only logged.
 
 **First drive** (a cold morning if possible, the car parked outside overnight):
 1. MAIN on at the start: "Steering Assist On" about 1 s after 10 mph with a healthy camera (unchanged), or the camera cues
@@ -388,14 +419,34 @@ new alert). On a morning when the car's own windshield camera faults:
   code commits (simulated commit by commit with `git merge-tree`), plus this HANDOFF, whose December paragraphs both
   rewrite: that merge is manual. Its Off cue text ("Cycle MAIN or press SET") goes into `steer_status.REARM_HINT` too.
   After it, re-run test_steer_status.py, `sf-fix/replays_fix.sh` (the S4 cues) and the selfdrived equivalence: zs keeps
-  the latch through standstill refusals and adds standstill and lateral-only states.
+  the latch through standstill refusals and adds standstill and lateral-only states (the S3 warning fires on any engaged
+  state without steering). Also the final judges' `sf-final-safety-1/test_zzz_final_safety_judge.py` and
+  `test_zzz_final_safety_long.py` (copied into the aol and opendbc mazda test directories of a synced copy) and
+  `sf-final-realworld-1/replays_final.sh`.
 - controlsd's carOutput read costs 5-16k instructions per engaged frame on the PC (two pycapnp field reads), 0.10-0.29 %
   of a real controlsd frame, above the spec's 0.2 % target on 4f--3 and under MRCC; pycapnp's `_get` would halve it
   but is a private API, not used in a control loop here.
 - R2's LONG excuse (December) ends its episode when LONG is granted again and has no repeat rule, and its wait also
   ends on a step with LONG not requested (`aol.long_withdrawal_unconfirmed`), the gap fixed here for LAT; not changed.
-- Dom's full AOL suite ran at c299732b1 (13,522 passed and the 28 baseline reds, `sf/aolfull2.*`). The judges' fixes
-  after it change only code behind selfdrived's TI_RE gate and in steer_status; the planned groups ran at the final head.
+- Dom's full AOL suite ran at c299732b1 (13,522 passed and the 28 baseline reds, `sf/aolfull2.*`) and again at
+  b58223512 (the final safety judge: 13,538 passed, the same 28 baseline reds, `sf-final-safety-1/aolfull/`); `verify.py
+  test --all` there: all 23 groups pass (`sf-final-safety-1/verify_all.log`).
+- A Torque Interceptor dropout while engaged still gives no warning: openpilot believes it is steering, and the S3
+  warning reacts only when openpilot itself has stopped steering (the panda refused). One drive case: 4f--6 (12-13)
+  20:07:16-20:07:47, TI off for 31 s at 44-60 mph, only a 2 s "Take Control / Turn Exceeds Steering Limit" at 20:07:27
+  (`sf-final-realworld-1/ti_fault_engaged_scan.txt`). card already computes the TI's fault (`carstate._log_ti_fault`);
+  publishing it to steer_status ("Steering Unavailable / Take the Wheel") needs a field or channel and an owner decision
+  on whether a dropout should also disengage.
+- Once the camera's fault has explained an episode, a refusal that persists after the camera recovers for another
+  reason does not escalate (the warning turns to "Take the Wheel" with no new sound); the same for a flag that appears
+  while steering is paused inside the 0.2 s wait. It needs a second, unrelated fault and has never been seen.
+- Pre-existing: a refusal that begins exactly on a step where steering is paused or not asked for (the driver's pause,
+  a TI fault, the wire's request bit) never raises the red alarm, as in caa35bfac (the LAT term needs lateral active on
+  the previous step); this build adds the orange warning after 0.5 s. A possible fix: escalate the S3 state (engaged,
+  LAT requested and refused, no camera flag) after a few seconds.
+- Logging only: a `_mazda_lat_withdrawal_logged` left over from an earlier unconfirmed episode suppresses a later
+  episode's `unconfirmed` line when its wait sees no LAT-requested step before the bound (the critical still fires;
+  `sf-final-safety-1/dbg/dbg_logged_flag.py`). Fix: clear it when an episode opens in `lateral_withdrawal_excused`.
 - Test gaps the judges' mutation run left (`sf-judge-measure/mutants.log`): the excuse's wire-time, transport-native and
   one-owner guards (critical through other selfdrived paths, not pinned alone), its LONG-allowed guard (the transport
   check covers it), a refusal starting under a driver override, the takeover's defer count at a takeover start (S1b),
@@ -1022,8 +1073,12 @@ sp7-mazda-long-ti1`, reboot. The first boot on the 0.11 base recalibrates and ma
 - comma three on the car, SSH as `comma` at `192.168.50.226` on the home Wi-Fi (key `~/.ssh/comma` on the PC
   `LinuxSandwich`); on its own hotspot it is `192.168.43.1`.
 - Logs: `/data/media/0/realdata_konik/<route>--<segment>/rlog.zst`, one segment a minute.
-- The automatic updater installs anything pushed to the branch as soon as the car is off, then reboots. A push
-  while a long tool runs on the device kills the run. Push, wait for the reboot, then run.
+- The updater downloads and stages a push soon after it (UpdateAvailable=1, `/data/safe_staging/finalized`), but
+  installs it at a scheduled restart, not when the car is switched off (checked on the device 2026-12-16):
+  `/data/starpilot/software/auto-install/settings.json`, cron `0 0 * * *` in UTC, so 4:00 PM Pacific daily, and only if
+  the car is parked and offroad in that minute (otherwise the next day). The owner can also install by hand from the
+  device's software settings while parked. Check with ssh: `/data/openpilot` HEAD against the UpdaterNewDescription
+  param. The restart kills a long tool running on the device: run it after the install.
 - Running a tool over plain ssh: `cd /data/openpilot && source launch_env.sh && export PYTHONPATH=/data/openpilot`
   first (the system python has no capnp). A copy of a tool at `/data/<tool>.py` also works and survives updates.
   Long runs: `nohup ... > log 2>&1 &`; `tune_export.py` takes about 15 s per segment. `Params()` from such a
