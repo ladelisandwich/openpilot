@@ -13,7 +13,7 @@ from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import (Alert, AlertSize, AlertStatus, AudibleAlert, EventName, Events, Priority,
                                                    VisualAlert)
 from openpilot.starpilot.car.mazda.selfdrive_hooks import MazdaSelfdrive
-from openpilot.starpilot.car.mazda.steer_status import REARM_HINT
+from openpilot.starpilot.car.mazda.steer_status import LATCH_DOWN_TEXT, REARM_HINT
 from opendbc.car.mazda.values import MazdaSafetyFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -174,8 +174,10 @@ def test_a_camera_loss_of_active_steering_warns_at_once():
   assert d.step(enabled=True, armed=True, active=False).alert_text_1 == 'Steering Unavailable'
 
 
-def test_steering_back_retires_it_and_says_steering_assist_on_after_a_second():
-  # 50--1: the camera recovered 07:41:57.722, engaged steering came back at .820 by itself
+def test_steering_back_retires_it_and_says_steering_resumed_after_a_second():
+  # 50--1: the camera recovered 07:41:57.722, engaged steering came back at .820 by itself. The latch had dropped at
+  # 07:41:43.818 and stayed down, so the brake at 07:42:23.9 ended steering: not "Steering Assist On" (AolCues' word for
+  # the latch rising, after which a brake leaves lateral-only steering) but what the next brake or CANCEL will do
   d = Drive()
   d.camera = True
   engaged_without_steering(d, 3)
@@ -185,11 +187,18 @@ def test_steering_back_retires_it_and_says_steering_assist_on_after_a_second():
   d.step(enabled=True, active=True, armed=False, seconds=0.98)
   assert d.texts(start) == []
   d.step(enabled=True, active=True, armed=False, seconds=2)
-  assert d.texts(start) == [('Steering Assist On', '')]
-  on = next(e for e in d.log[start:] if e[1] == 'Steering Assist On')
-  assert on[3] == AudibleAlert.prompt and on[4] == AlertStatus.normal
+  assert d.texts(start) == [('Steering Resumed', LATCH_DOWN_TEXT)]
+  resumed = next(e for e in d.log[start:] if e[1] == 'Steering Resumed')
+  assert resumed[3] == AudibleAlert.prompt and resumed[4] == AlertStatus.normal
   d.step(enabled=True, active=True, armed=False, seconds=10)
-  assert d.texts(start) == [('Steering Assist On', '')]
+  assert d.texts(start) == [('Steering Resumed', LATCH_DOWN_TEXT)]
+  # the latch kept through the loss (card keeps it below 7 mph): a brake or CANCEL leaves lateral-only steering
+  d = Drive()
+  d.step(enabled=True, active=True, armed=True, seconds=2)
+  d.step(enabled=True, active=False, armed=True, seconds=1)
+  start = len(d.log)
+  d.step(enabled=True, active=True, armed=True, seconds=2)
+  assert d.texts(start) == [('Steering Resumed', '')]
 
 
 def test_the_camera_text_holds_through_the_gap_before_steering_returns():
@@ -213,7 +222,7 @@ def test_a_short_return_keeps_the_episode_no_second_sound_and_no_on_cue():
   current = engaged_without_steering(d, 0.01)
   assert current.alert_text_1 == 'Steering Unavailable' and current.audible_alert == AudibleAlert.none
   engaged_without_steering(d, 5)
-  assert d.sounds(AudibleAlert.warningSoft) == 1 and ('Steering Assist On', '') not in d.texts()
+  assert d.sounds(AudibleAlert.warningSoft) == 1 and 'Steering Resumed' not in [t1 for t1, _ in d.texts()]
 
 
 def test_nothing_after_a_disengage_and_nothing_for_overrides_or_lateral_only():
@@ -366,7 +375,7 @@ def test_no_available_cue_when_engaged_the_latch_is_up_main_is_off_or_the_camera
     d.step(seconds=3, **{'armed': False, **kw})
     return d.texts()[1:]
   assert recover() == [('Steering Assist Available', REARM_HINT)]
-  assert recover(enabled=True, active=True) == []        # engaged at the recovery: the On cue's business
+  assert recover(enabled=True, active=True) == []        # engaged at the recovery: the Resumed cue's business
   assert recover(armed=True, active=True) == [('Steering Assist On', '')]  # re-armed meanwhile: AolCues' On cue only
   assert recover(main=False) == []
   assert recover(gear='park') == []

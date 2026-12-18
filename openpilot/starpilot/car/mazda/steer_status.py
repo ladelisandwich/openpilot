@@ -15,7 +15,10 @@ warning (before AolCues, so its cues wait behind it): engaged, lateral wanted an
   steer-required dash warning and warningSoft for the first STEER_WARNING_SOUND_NS of the episode, then silent, re-added
   every frame and retired the frame it ends. Never with a soft or immediate disable event (their own alerts speak). An
   episode ends at a disengage, or when steering has been back STEER_ON_AFTER_NS while still engaged: then one "Steering
-  Assist On". A shorter return keeps the episode: no second sound.
+  Resumed", with LATCH_DOWN_TEXT while the always-on latch is down (after a camera loss above 7 mph it is: card drops
+  it at the refused wire and the panda clears its token), when the next brake or CANCEL ends steering instead of
+  leaving it to lateral-only. "Steering Assist On" is AolCues' word for the latch rising. A shorter return keeps the
+  episode: no second sound.
 cues (after AolCues): mid, normal, LOW, prompt, AolCues' rules (wait at most CUE_DEFER_NS while another alert is up,
   retired when one appears):
   E1 the latch falls while not engaged with the camera's fault shown: AolCues' own Off cue (steering was active) is
@@ -26,7 +29,7 @@ cues (after AolCues): mid, normal, LOW, prompt, AolCues' rules (wait at most CUE
      within 1 s (a brake or a CANCEL, which otherwise keep lateral-only going): "Steering Assist Off" / REARM_HINT ("Car
      Camera Unavailable" while the fault is still shown).
   E4 the camera's fault clear for CAMERA_CLEAR_NS after a lost latch, not engaged, the latch down: one "Steering Assist
-     Available" / REARM_HINT. Engaged at that moment: nothing (the On cue, and E3 at the disengage).
+     Available" / REARM_HINT. Engaged at that moment: nothing (the Resumed cue, and E3 at the disengage).
 """
 from copy import copy
 
@@ -40,7 +43,7 @@ BUTTON_CANCEL = EventName.buttonCancel  # car_events adds it for every CANCEL pr
 STEER_UNAVAILABLE_NS = 500_000_000      # engaged without steering this long: warn (engagement acks took at most 99 ms)
 STEER_LOSS_RECENT_NS = 1_000_000_000    # steering active this recently and the camera's fault shown: warn at once
 STEER_WARNING_SOUND_NS = 2_000_000_000  # the warning's sound and dash warning, from the episode's start
-STEER_ON_AFTER_NS = 1_000_000_000       # steering back this long while engaged: the episode ends, "Steering Assist On"
+STEER_ON_AFTER_NS = 1_000_000_000       # steering back this long while engaged: the episode ends, "Steering Resumed"
 CAMERA_CLEAR_NS = 1_000_000_000         # the fault clear this long: the camera episode is over (E4)
 TOGGLE_NS = 1_000_000_000               # selfdrive_hooks.AOL_DRIVER_TOGGLE_NS: a MAIN/LKAS press (AolCues.toggle_ns) or a
                                         # CANCEL this recent explains a latch drop (a mapped AOL action)
@@ -59,6 +62,7 @@ CUE_ALERTS = (ON_ALERT, OFF_ALERT, AVAILABLE_ALERT)
 
 CAMERA_TEXT = "Car Camera Unavailable"
 REARM_HINT = "Cycle MAIN while moving, or press SET"  # AolCues' Off cue's text2
+LATCH_DOWN_TEXT = "Brake or CANCEL Ends Steering"     # the Resumed cue's text2 while the always-on latch is down
 
 
 def _warning(camera: bool, sound: bool) -> Alert:
@@ -129,7 +133,7 @@ class SteeringStatus:
         self.on_ns = now_ns
       elif now_ns - self.on_ns >= STEER_ON_AFTER_NS:
         self.episode_ns = self.on_ns = self.camera_text_ns = 0
-        self.due = (ON_ALERT, "Steering Assist On", "", ON_SECONDS, now_ns)
+        self.due = (ON_ALERT, "Steering Resumed", "", ON_SECONDS, now_ns)  # text2 by the latch when shown (cues)
     shown = False
     if enabled and desired_lateral and not lateral_active:
       self.unavailable_ns = self.unavailable_ns or now_ns
@@ -238,6 +242,8 @@ class SteeringStatus:
       self.due = None
     elif not busy:
       self.due, self.cue_live = None, True
+      if alert_type == ON_ALERT and latch is False:
+        text2 = LATCH_DOWN_TEXT
       return [*alerts, _cue(alert_type, text1, text2, seconds)]
     return alerts
 
