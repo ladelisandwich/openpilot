@@ -181,8 +181,9 @@ def events_of(names):
   return events
 
 
-def car_state(main=True, buttons=(), gear='drive', can_valid=True, v=10.):
-  cs = structs.CarState(canValid=can_valid, canTimeout=not can_valid, gearShifter=gear, vEgo=v, standstill=v == 0.)
+def car_state(main=True, buttons=(), gear='drive', can_valid=True, v=10., ti=False):
+  cs = structs.CarState(canValid=can_valid, canTimeout=not can_valid, gearShifter=gear, vEgo=v, standstill=v == 0.,
+                        carFaultedNonCritical=ti)
   cs.cruiseState.available = main
   cs.buttonEvents = [structs.CarState.ButtonEvent(type=b, pressed=True) for b in buttons]
   return cs.as_reader()
@@ -400,3 +401,46 @@ def test_selfdrived_shows_the_cue_through_its_alert_manager_and_keeps_safety_ale
   with patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', return_value=now[0]):
     other.update_alerts(car_state())
   assert other.AM.current_alert.alert_text_1 == ''
+
+
+def test_selfdrived_shows_the_ti_warning_and_steer_saturated_over_it():
+  # the Torque Interceptor's fault on carState (card: carFaultedNonCritical) while selfdrived's axis decision steers:
+  # selfdrived's own update_alerts and AlertManager show the TI warning, and "Turn Exceeds Steering Limit" over it once
+  # its sound is over (4f--6 20:07:27.107)
+  from openpilot.selfdrive.selfdrived.events import ET, AudibleAlert, Priority
+  from openpilot.starpilot.aol.runtime import AxisDecision
+  now = [10_000_000_000]
+
+  def step(drive, *, ti=True, events=(), types=()):
+    now[0] += 10_000_000
+    drive.sm.frame += 1
+    drive.aol_last_intent = NS(lateralArmed=True, allowedLatch=True, pauseLateral=False)
+    drive.aol_axis_decision = AxisDecision(desired_lateral=True, lateral_active=True, native_acknowledged=True)
+    drive.events = events_of(events)
+    drive.state_machine.current_alert_types = [ET.PERMANENT, *types]
+    with patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', return_value=now[0]):
+      drive.update_alerts(car_state(ti=ti))
+    return drive.AM.current_alert
+  hooks = MazdaSelfdrive(ti_re(), FakeParams())
+  hooks.aol_cue.armed = True  # armed before this window: no "Steering Assist On"
+  drive = _selfdrived(hooks)
+  assert step(drive).alert_text_1 == ''
+  for _ in range(48):
+    step(drive)
+  assert step(drive).alert_text_1 == ''                       # 0.49 s
+  alert = step(drive)                                         # 0.50 s
+  assert (alert.alert_type, alert.alert_text_1, alert.priority, alert.audible_alert) == \
+         ('mazdaTiDropout/warning', 'Steering Reduced', Priority.MID, AudibleAlert.warningSoft)
+  for _ in range(250):
+    alert = step(drive)
+  assert (alert.alert_type, alert.priority, alert.audible_alert) == ('mazdaTiDropout/warning', Priority.LOWER, AudibleAlert.none)
+  alert = step(drive, events=[EventName.steerSaturated], types=[ET.WARNING])
+  assert (alert.alert_type, alert.audible_alert) == ('steerSaturated/warning', AudibleAlert.promptRepeat)
+  for _ in range(100):
+    step(drive, events=[EventName.steerSaturated], types=[ET.WARNING])
+  alert = step(drive)                                         # the curve is over
+  assert (alert.alert_type, alert.priority, alert.audible_alert) == ('mazdaTiDropout/warning', Priority.LOWER, AudibleAlert.none)
+  # every other car (no hooks): nothing
+  other = _selfdrived(None)
+  for _ in range(100):
+    assert step(other).alert_text_1 == ''

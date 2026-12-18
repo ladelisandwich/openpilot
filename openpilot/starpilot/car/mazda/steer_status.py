@@ -30,6 +30,23 @@ cues (after AolCues): mid, normal, LOW, prompt, AolCues' rules (wait at most CUE
      Camera Unavailable" while the fault is still shown).
   E4 the camera's fault clear for CAMERA_CLEAR_NS after a lost latch, not engaged, the latch down: one "Steering Assist
      Available" / REARM_HINT. Engaged at that moment: nothing (the Resumed cue, and E3 at the disengage).
+
+ti_warning (after warning, before AolCues): the Torque Interceptor stops steering while openpilot steers. card publishes
+  the TI's fault as carState.carFaultedNonCritical (opendbc mazda carstate.ti_fault: DISCOVER/OFF or a violation or
+  error code, once it has run or has sent 3 s without running). The panda reads only the TI's torque and
+  steerFaultTemporary needs LKAS_BLOCK, so above about 30-40 mph nothing else said so: 0000004f--e5d1402902--6 (12-13)
+  20:07:16.407-47.706, 31 s of 0x33 TK_WLOAD at 44-60 mph, engaged, with only a 2 s "Turn Exceeds Steering Limit" at
+  20:07:27. There openpilot keeps steering on the car's own lane-keep channel (LKAS_EFFECTIVE about 0.9 of the command):
+  reduced, not gone. While lateral is active (selfdrived's axis decision, engaged or lateral-only) and the fault has
+  lasted STEER_UNAVAILABLE_NS: an orange "Steering Reduced" / "Torque Interceptor Fault: Keep Hands On", Priority.MID
+  with warningSoft and the steer-required dash warning for the first STEER_WARNING_SOUND_NS of the episode, then
+  Priority.LOWER and silent, so "Turn Exceeds Steering Limit", driver-monitoring and lane-change prompts show over it.
+  Re-added every frame lateral is active (inside an episode without a new debounce) and retired the frame it is not.
+  Never with a soft or immediate disable event. The episode ends when the fault has been clear STEER_ON_AFTER_NS,
+  steering or not: the warning is held until then (route 00000099 tripped again 0.14-0.58 s after four of its returns),
+  then one "Steering Resumed" if steering (LATCH_DOWN_TEXT while the always-on latch is down). One sound per episode: a
+  TI that stays off does not nag. Where LKAS_BLOCK is set (low speed) steerFaultTemporary withdraws lateral and its own
+  alerts speak. Warn only: no event, no state.
 """
 from copy import copy
 
@@ -58,11 +75,15 @@ CUE_EVENT = 'mazdaSteerCue'
 ON_ALERT = 'mazdaSteerOn/notification'
 OFF_ALERT = 'mazdaSteerOff/notification'
 AVAILABLE_ALERT = 'mazdaSteerAvailable/notification'
-CUE_ALERTS = (ON_ALERT, OFF_ALERT, AVAILABLE_ALERT)
+TI_WARNING_EVENT = 'mazdaTiWarning'     # the Torque Interceptor warning's own event type
+TI_WARNING_ALERT = 'mazdaTiDropout/warning'
+TI_ON_ALERT = 'mazdaTiResumed/notification'
+CUE_ALERTS = (ON_ALERT, OFF_ALERT, AVAILABLE_ALERT, TI_ON_ALERT)
 
 CAMERA_TEXT = "Car Camera Unavailable"
 REARM_HINT = "Cycle MAIN while moving, or press SET"  # AolCues' Off cue's text2
 LATCH_DOWN_TEXT = "Brake or CANCEL Ends Steering"     # the Resumed cue's text2 while the always-on latch is down
+TI_TEXT = ("Steering Reduced", "Torque Interceptor Fault: Keep Hands On")
 
 
 def _warning(camera: bool, sound: bool) -> Alert:
@@ -70,6 +91,15 @@ def _warning(camera: bool, sound: bool) -> Alert:
                 AlertSize.mid, Priority.MID, VisualAlert.steerRequired if sound else VisualAlert.none,
                 AudibleAlert.warningSoft if sound else AudibleAlert.none, .2)
   alert.alert_type, alert.event_type = WARNING_ALERT, WARNING_EVENT
+  return alert
+
+
+def _ti_warning(sound: bool) -> Alert:
+  # after the sound LOWER: every LOW-or-higher alert ("Turn Exceeds Steering Limit", driver monitoring) shows over it
+  alert = Alert(*TI_TEXT, AlertStatus.userPrompt, AlertSize.mid, Priority.MID if sound else Priority.LOWER,
+                VisualAlert.steerRequired if sound else VisualAlert.none,
+                AudibleAlert.warningSoft if sound else AudibleAlert.none, .2)
+  alert.alert_type, alert.event_type = TI_WARNING_ALERT, TI_WARNING_EVENT
   return alert
 
 
@@ -114,6 +144,10 @@ class SteeringStatus:
     self.clear_checked = False   # E4 looked at this clear
     self.due = None              # (alert_type, text1, text2, seconds, since_ns): a cue to show once nothing is up
     self.cue_live = False
+    self.ti_since_ns = 0         # the TI's fault while steering, no episode open: since (0: not now)
+    self.ti_episode_ns = 0       # a TI warning episode (shown): its start, for the sound (0: none)
+    self.ti_clear_ns = 0         # the TI's fault clear since, while an episode is open (0: faulted)
+    self.ti_live = False         # the TI warning was handed to the AlertManager last frame
 
   def camera(self) -> bool:
     return self.camera_reader(self.sm, self.car_state_ns)
@@ -155,6 +189,36 @@ class SteeringStatus:
       self.warning_live = False
       clear_event_types.add(WARNING_EVENT)
     return alerts
+
+  def ti_warning(self, alerts, clear_event_types, CS, lateral_active, events, now_ns):
+    """After warning, before AolCues: add this frame's Torque Interceptor warning, if any. `CS` is the carState
+    selfdrived is processing (carFaultedNonCritical: the TI's fault), `lateral_active` selfdrived's axis decision.
+    MazdaSelfdrive.aol_cues skips the call on the frames this first branch returns from with nothing open."""
+    if not self.ti_episode_ns:
+      if not lateral_active or not CS.carFaultedNonCritical:
+        # steering with the TI running, or not steering (then the carState is not read)
+        self.ti_since_ns = 0
+        return alerts
+      self.ti_since_ns = self.ti_since_ns or now_ns
+      if now_ns - self.ti_since_ns < STEER_UNAVAILABLE_NS or _disable_event(events):
+        return alerts
+      self.ti_episode_ns, self.ti_since_ns = now_ns, 0
+    else:
+      if CS.carFaultedNonCritical:
+        self.ti_clear_ns = 0
+      elif not self.ti_clear_ns:
+        self.ti_clear_ns = now_ns
+      elif now_ns - self.ti_clear_ns >= STEER_ON_AFTER_NS:  # the TI back long enough: the episode ends, steering or not
+        self.ti_episode_ns = self.ti_clear_ns = 0
+        if lateral_active:
+          self.due = (TI_ON_ALERT, "Steering Resumed", "", ON_SECONDS, now_ns)  # text2 by the latch when shown (cues)
+      if not (self.ti_episode_ns and lateral_active) or _disable_event(events):
+        if self.ti_live:
+          self.ti_live = False
+          clear_event_types.add(TI_WARNING_EVENT)
+        return alerts
+    self.ti_live = True
+    return [*alerts, _ti_warning(now_ns - self.ti_episode_ns < STEER_WARNING_SOUND_NS)]
 
   def cues(self, alerts, before, clear_event_types, kw, aol_enabled, aol_cue):
     """After AolCues: `alerts` is its result, `before` what it was given, `kw` AolCues' keyword arguments, `aol_cue` it
@@ -236,13 +300,13 @@ class SteeringStatus:
     if self.due is None:
       return alerts
     alert_type, text1, text2, seconds, since_ns = self.due
-    still = (enabled and kw['lateral_active'] if alert_type == ON_ALERT else
+    still = (enabled and kw['lateral_active'] if alert_type == ON_ALERT else kw['lateral_active'] if alert_type == TI_ON_ALERT else
              not enabled and latch is False and self._steering_expected(CS))
     if not still or now_ns - since_ns > CUE_DEFER_NS:
       self.due = None
     elif not busy:
       self.due, self.cue_live = None, True
-      if alert_type == ON_ALERT and latch is False:
+      if alert_type in (ON_ALERT, TI_ON_ALERT) and latch is False:
         text2 = LATCH_DOWN_TEXT
       return [*alerts, _cue(alert_type, text1, text2, seconds)]
     return alerts

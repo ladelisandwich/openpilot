@@ -64,7 +64,8 @@ class MazdaSelfdrive:
     self.lateral_only_gate = LateralOnlyGate() if ti_re_qualified(CP, marked_only=True) else None
     self.parked_off = ParkedOffTail() if ti_re_qualified(CP, marked_only=True) else None
     # the same car: the car camera's fault explains a steering refusal (camera_fault), and the driver is told when
-    # steering is gone while engaged or around that fault in lateral-only (steer_status.SteeringStatus, from aol_cues)
+    # steering is gone while engaged or around that fault in lateral-only, and when the Torque Interceptor drops out
+    # while openpilot steers (steer_status.SteeringStatus, from aol_cues)
     self.ti_re = ti_re_qualified(CP, marked_only=True)
     self.steer_status = SteeringStatus(AOL_OFF_ALERT, self.camera_fault) if self.ti_re else None
     self.refresh(params)
@@ -92,8 +93,9 @@ class MazdaSelfdrive:
                **kwargs):
     """selfdrived.update_alerts, before the alerts go to the AlertManager: add this frame's always-on lateral cue, if
     any, to `alerts`; add AOL_CUE_EVENT to `clear_event_types` to retire a shown one. TI_RE only. With selfdrived's
-    desired_lateral and SubMaster also the steering warning and cues of steer_status.SteeringStatus: the warning goes
-    in before AolCues (its cues wait behind it), its cues after."""
+    desired_lateral and SubMaster also the steering warnings and cues of steer_status.SteeringStatus: the warnings (the
+    car camera's, then the Torque Interceptor's from this carState) go in before AolCues (its cues wait behind them),
+    their cues after."""
     if self.aol_cue is None:
       return alerts
     held = self.lateral_only_gate is not None and self.lateral_only_gate.paused
@@ -101,8 +103,16 @@ class MazdaSelfdrive:
     if status is None or desired_lateral is None or sm is None:
       return self.aol_cue.update(alerts, clear_event_types, held=held, **kwargs)
     status.sm, status.car_state_ns = sm, car_state_ns
-    warned = status.warning(alerts, clear_event_types, kwargs['enabled'], desired_lateral, kwargs['lateral_active'],
+    lateral_active = kwargs['lateral_active']
+    warned = status.warning(alerts, clear_event_types, kwargs['enabled'], desired_lateral, lateral_active,
                             kwargs['events'], kwargs['now_ns'])
+    # the Torque Interceptor's warning, only when it has something to do: an episode or its debounce open, or steering
+    # with the TI's fault on this carState (on every other frame it would change nothing). CS._get is the reader's own
+    # field getter, which attribute access calls: about 3k instructions less on every steering frame (pycapnp 2.1.0;
+    # Dom's pandad_api_impl reads every CAN frame through these getters for the same reason)
+    if status.ti_episode_ns or status.ti_since_ns or (lateral_active and kwargs['CS']._get('carFaultedNonCritical')):
+      warned = status.ti_warning(warned, clear_event_types, kwargs['CS'], lateral_active, kwargs['events'],
+                                 kwargs['now_ns'])
     out = self.aol_cue.update(warned, clear_event_types, held=held, **kwargs)
     return status.cues(out, warned, clear_event_types, kwargs, aol_enabled, self.aol_cue)
 
