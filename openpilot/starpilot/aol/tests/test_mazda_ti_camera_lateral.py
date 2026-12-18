@@ -281,6 +281,16 @@ def test_the_stock_car_and_another_brand_stay_critical_with_the_flag():
     assert not sd.mazda_hooks.ti_re
     axis, state, command = drive(10, allowed=False, panda_controls_allowed=False, authority_unavailable=True)
     assert critical(sd, axis) and not state.enabled and not first_ns(sd)
+  # controls_allowed held (it has no openpilot longitudinal, LONG is not requested): every check of the excuse itself
+  # would pass, so only selfdrived's TI_RE gate keeps the stock car's LAT refusal critical at once, without the wait
+  stack, sd, cs, drive = harness(ti_re=False)
+  with stack:
+    for tick in range(10, 21):  # steering, controls_allowed in the wire and in pandaStates (10 Hz)
+      axis, state, command = drive(tick, panda_controls_allowed=True)
+      assert axis.lateralActive and state.enabled
+    assert sd.sm['pandaStates'][0].controlsAllowed
+    axis, state, command = drive(21, allowed=False, panda_controls_allowed=True)
+    assert critical(sd, axis) and not state.enabled and not first_ns(sd)
   case = fixture.IoniqAvailabilityTests(methodName='runTest')
   from contextlib import ExitStack
   from openpilot.common.prefix import OpenpilotPrefix
@@ -366,3 +376,36 @@ def test_the_excuse_needs_main_drive_valid_can_and_engagement(engaged, guard):
   elif guard == 'not_engaged':
     sd.enabled = False
   assert not aol.lateral_withdrawal_excused(sd, car, native, now, camera=True)
+
+
+@pytest.mark.parametrize('lost', (None, 'wire', 'panda_states'), ids=('held', 'wire_slot', 'panda_states'))
+def test_the_excuse_needs_controls_allowed_in_the_wire_and_in_panda_states(engaged, lost):
+  # with LONG requested the transport check already needs controls_allowed, and through selfdrived other paths make
+  # such a refusal critical too; with LONG not requested only the excuse's own two checks stand, so they are checked here
+  from dataclasses import replace
+  sd, cs, drive = engaged
+  for tick in range(10, 21):  # pandaStates comes at 10 Hz
+    drive(tick, authority_unavailable=True, panda_controls_allowed=lost != 'panda_states', **REFUSED)
+  native = sd.aol_decision_native
+  native = replace(native, requestedLongitudinal=False, longitudinalAllowed=False,
+                   pandaInventory=tuple(replace(slot, controlsAllowed=lost != 'wire') for slot in native.pandaInventory))
+  assert bool(sd.sm['pandaStates'][0].controlsAllowed) is (lost != 'panda_states')
+  car = structs.CarState(canValid=True, gearShifter=structs.CarState.GearShifter.drive, vEgo=20.)
+  car.cruiseState.available = True
+  sd.enabled, sd.aol_published_input_native = True, native
+  excused = aol.lateral_withdrawal_excused(sd, car, native, int(native.observedMonoTime), camera=True)
+  assert excused is (lost is None)  # held: the same native passes every other check
+
+
+@pytest.mark.parametrize('since_s', (0.5, 9.99, 10.01))
+def test_the_repeat_window_is_10_s(engaged, since_s):
+  # the harness cases reach the repeat rule 0.49 s and 10.01 s after a grant came back; this pins its length
+  sd, cs, drive = engaged
+  drive(10, authority_unavailable=True, **REFUSED)  # a LAT-only refusal the camera confirmed: no wait open
+  native = sd.aol_decision_native
+  car = structs.CarState(canValid=True, gearShifter=structs.CarState.GearShifter.drive, vEgo=20.)
+  car.cruiseState.available = True
+  now = int(native.observedMonoTime)
+  sd.aol_published_input_native, sd._mazda_lat_withdrawal_regranted_ns = native, now - round(since_s * 1e9)
+  assert not first_ns(sd)
+  assert aol.lateral_withdrawal_excused(sd, car, native, now, camera=False) is (since_s > 10)
