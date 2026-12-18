@@ -22,6 +22,7 @@ from openpilot.selfdrive.selfdrived.events import ET, Alert, AlertSize, AlertSta
 from openpilot.starpilot.aol.intent import ButtonType
 from openpilot.starpilot.aol.runtime import INTENT_MAX_AGE_NS
 from openpilot.starpilot.car.mazda.hybrid_buttons import HornBookmarks, mazda_hybrid_buttons_active, planner_experimental
+from openpilot.starpilot.car.mazda.steer_status import SteeringStatus
 
 EventName = log.OnroadEvent.EventName
 # looked up once: the gate, the cues and the shutdown tail read them on every selfdrived frame
@@ -62,8 +63,10 @@ class MazdaSelfdrive:
     self.aol_cue = AolCues() if ti_re_qualified(CP, marked_only=True) else None
     self.lateral_only_gate = LateralOnlyGate() if ti_re_qualified(CP, marked_only=True) else None
     self.parked_off = ParkedOffTail() if ti_re_qualified(CP, marked_only=True) else None
-    # the same car: the car camera's fault explains a steering refusal (camera_fault)
+    # the same car: the car camera's fault explains a steering refusal (camera_fault), and the driver is told when
+    # steering is gone while engaged or around that fault in lateral-only (steer_status.SteeringStatus, from aol_cues)
     self.ti_re = ti_re_qualified(CP, marked_only=True)
+    self.steer_status = SteeringStatus(AOL_OFF_ALERT, self.camera_fault) if self.ti_re else None
     self.refresh(params)
 
   def refresh(self, params) -> None:
@@ -85,13 +88,23 @@ class MazdaSelfdrive:
   def planner_mode(self, experimental_mode: bool) -> bool:
     return planner_experimental(experimental_mode, self.hybrid_choice) if self.hybrid_long else experimental_mode
 
-  def aol_cues(self, alerts, clear_event_types, **kwargs):
+  def aol_cues(self, alerts, clear_event_types, *, desired_lateral=None, sm=None, car_state_ns=0, aol_enabled=False,
+               **kwargs):
     """selfdrived.update_alerts, before the alerts go to the AlertManager: add this frame's always-on lateral cue, if
-    any, to `alerts`; add AOL_CUE_EVENT to `clear_event_types` to retire a shown one. TI_RE only."""
+    any, to `alerts`; add AOL_CUE_EVENT to `clear_event_types` to retire a shown one. TI_RE only. With selfdrived's
+    desired_lateral and SubMaster also the steering warning and cues of steer_status.SteeringStatus: the warning goes
+    in before AolCues (its cues wait behind it), its cues after."""
     if self.aol_cue is None:
       return alerts
     held = self.lateral_only_gate is not None and self.lateral_only_gate.paused
-    return self.aol_cue.update(alerts, clear_event_types, held=held, **kwargs)
+    status = self.steer_status
+    if status is None or desired_lateral is None or sm is None:
+      return self.aol_cue.update(alerts, clear_event_types, held=held, **kwargs)
+    status.sm, status.car_state_ns = sm, car_state_ns
+    warned = status.warning(alerts, clear_event_types, kwargs['enabled'], desired_lateral, kwargs['lateral_active'],
+                            kwargs['events'], kwargs['now_ns'])
+    out = self.aol_cue.update(warned, clear_event_types, held=held, **kwargs)
+    return status.cues(out, warned, clear_event_types, kwargs, aol_enabled, self.aol_cue)
 
   def camera_fault(self, sm, car_state_ns: int) -> bool:
     """The car camera's fault as card published it for this carState (starpilotCarState.lateralAuthorityUnavailable,

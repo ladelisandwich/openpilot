@@ -1354,7 +1354,11 @@ class SelfdriveD:
       # Mazda TI + radar emulation always-on lateral: "Steering Assist On/Off" cues, never over a safety alert
       alerts = self.mazda_hooks.aol_cues(alerts, clear_event_types, CS=CS, intent=self.aol_last_intent, enabled=self.enabled,
                                          lateral_active=self.aol_axis_decision.lateral_active, events=self.events,
-                                         entries=tuple(self.AM.alerts.values()), frame=self.sm.frame, now_ns=now_ns)
+                                         entries=tuple(self.AM.alerts.values()), frame=self.sm.frame, now_ns=now_ns,
+                                         desired_lateral=self.aol_axis_decision.desired_lateral, sm=self.sm,
+                                         car_state_ns=self.aol_car_state_log_ns,
+                                         aol_enabled=bool(getattr(self, 'aol_settings', None) is not None and
+                                                          self.aol_settings.enabled))
     from openpilot.starpilot.audio.departure_alert import protect_safety_alerts
     retained = ()
     if departure:
