@@ -21,6 +21,16 @@ WHEELS = ("FL", "FR", "RL", "RR")
 CRZ_BUTTONS = ("CAN_OFF", "RES", "SET_P", "SET_M", "DISTANCE_LESS", "DISTANCE_MORE", "MODE_X", "MODE_Y", "TJA_BUTTON")
 
 
+def camera_fault(laneinfo_err: bool, laneinfo_fresh: bool, lkas_err1: bool) -> bool:
+  """The car's own windshield camera (bus 2) reports its fault. The panda refuses all of the Torque Interceptor + radar
+  emulation car's steering while CAM_LKAS ERR_BIT_1 is set (mazda_stock_aol.h, engaged too). CAM_LANEINFO's ERR_BIT
+  comes with it in every episode of 271 rlogs and 19-50 ms earlier at every onset, never without it (route 00000050,
+  2026-12-17: 07:40:38-07:41:57, 07:43:33-07:45:03, 07:51:18-07:52:00; 11-25 08:35), so selfdrived sees the fault
+  before or with the panda's refusal; a stale CAM_LANEINFO counts for nothing. NO_ERR_BIT (only in the first 6 s of a
+  drive, never with ERR_BIT) is not part of it."""
+  return bool((laneinfo_fresh and laneinfo_err) or lkas_err1)
+
+
 class DashboardCameraParser(CANParser):
   def __init__(self, dbc_name):
     super().__init__(dbc_name, [], 2)
@@ -58,6 +68,9 @@ class CarState(CarStateBase):
     ti_re = ti_re_qualified(CP)
     self.hold_invalid_wheel_speeds = ti_re
     self.log_ti_faults = ti_re
+    # the same car: the car camera's fault (camera_fault), published by card on starpilotCarState for selfdrived
+    self.report_camera_fault = ti_re
+    self.camera_fault = False
     self.ti_seen_run = False
     self.ti_fault_ns: int | None = None
     self.acc_active_last = False
@@ -304,6 +317,8 @@ class CarState(CarStateBase):
     settled = cam_fresh and not (laneinfo["NO_ERR_BIT"] or laneinfo["ERR_BIT"])
     self.fsc_settled_frames = self.fsc_settled_frames + 1 if settled else 0
     ret.steerFaultPermanent = cp_cam.vl["CAM_LKAS"]["ERR_BIT_1"] == 1 if not self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR else False
+    if self.report_camera_fault:
+      self.camera_fault = camera_fault(laneinfo["ERR_BIT"] == 1, cam_fresh, cp_cam.vl["CAM_LKAS"]["ERR_BIT_1"] == 1)
 
     # cruise control button events: cancel (stock always-on-lateral cars only), distance, inc, dec, and the
     # dash lane-keep button as the LKAS button. The list is built in Python before assigning: reading

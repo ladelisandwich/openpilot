@@ -20,7 +20,14 @@ def compose(cp, parsed, state, message, *, car_state_stamp):
   if not capable(cp):
     return message
   message = write_stop_sign(parsed, state, message, car_state_stamp=car_state_stamp)
-  return write_body_inputs(parsed, message)
+  message = write_body_inputs(parsed, message)
+  # The car camera's fault on the Torque Interceptor + radar emulation car (opendbc mazda carstate.camera_fault, False on
+  # every other Mazda): its panda then refuses all steering, and selfdrived reads this to explain that refusal
+  # (starpilot/car/mazda/aol.lateral_withdrawal_excused). An existing field: its only other readers are GM's. The message
+  # is new every frame and the field False in it: written only when set (a capnp write costs about 10k instructions).
+  if getattr(parsed, 'camera_fault', False):
+    message.starpilotCarState.lateralAuthorityUnavailable = True
+  return message
 
 
 # The body inputs the car state reads for openpilot's own use (opendbc mazda carstate; tools/mazda/CONTROLLABILITY.md),
