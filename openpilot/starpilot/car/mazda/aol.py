@@ -160,19 +160,27 @@ def lateral_withdrawal_unconfirmed(sd, native, requested, now_ns, *, camera, v_e
   """selfdrived, every step while an excused denial waits for the camera: lost permission (critical, as before the
   excuse) once it is still unexplained after LAT_WITHDRAWAL_CONFIRM_NS. selfdrived drops lateral on the excused step, so
   the LAT term, which needs lateral active on the previous step, cannot see the bound run out; this does. The episode
-  ends with the camera's fault shown (confirmed), the native gone, LAT allowed again (before the camera explained it:
-  remembered for LAT_WITHDRAWAL_REPEAT_NS) or no longer requested by the wire, or selfdrived no longer wanting LAT."""
+  ends only with LAT allowed again (before the camera explained it: remembered for LAT_WITHDRAWAL_REPEAT_NS), the
+  camera's fault shown (confirmed) or openpilot no longer engaged. A step without the wire, or with LAT not requested in
+  it or not wanted by selfdrived (the driver's pause, a TI fault, a wire whose request bits dropped for one period) keeps
+  the episode, and the bound is decided at the next step that requests LAT and is refused again: ending it there let a
+  genuine refusal that outlasted one such step escape the bound for good (the LAT term never fires again)."""
   first = getattr(sd, '_mazda_lat_withdrawal_first_ns', 0)
   if not first:
     return False
-  if native is None or native.lateralAllowed or not native.requestedLateral or not requested.desired_lateral:
-    if native is not None and native.lateralAllowed and not camera:
+  if native is not None and native.lateralAllowed:  # the panda grants LAT only while it is requested
+    if not camera:
       sd._mazda_lat_withdrawal_regranted_ns = now_ns
     sd._mazda_lat_withdrawal_first_ns = 0
     return False
   if camera:
     sd._mazda_lat_withdrawal_first_ns = 0
     _lateral_withdrawal_log(sd, 'confirmed', now_ns - first, v_ego)
+    return False
+  if not sd.enabled:
+    sd._mazda_lat_withdrawal_first_ns = 0
+    return False
+  if native is None or not native.requestedLateral or not requested.desired_lateral:
     return False
   late = now_ns - first > LAT_WITHDRAWAL_CONFIRM_NS
   if late and not getattr(sd, '_mazda_lat_withdrawal_logged', False):

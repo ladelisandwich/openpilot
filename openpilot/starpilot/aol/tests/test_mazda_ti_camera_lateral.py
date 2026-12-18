@@ -7,7 +7,9 @@ cruise twice (07:43:33 under emulation: the wire's refusal .012, the CAM_LKAS fr
 MRCC). card publishes the fault on starpilotCarState (lateralAuthorityUnavailable); a LAT-only refusal it shows at the
 refused step, or within 200 ms of the first refused wire, keeps openpilot engaged on gas and brake with steering off and
 no cancel; still unexplained after 200 ms it is critical as before, and so is an unexplained one within 10 s of an
-unexplained one that ended with LAT granted again. Every other refusal (LONG too, controls_allowed
+unexplained one that ended with LAT granted again. Only LAT granted again, the camera or a disengage ends that wait: a
+step without LAT requested or wanted (the driver's pause, a TI fault, the wire's request bits) or without the wire
+keeps it, and the next step that requests LAT and is refused decides. Every other refusal (LONG too, controls_allowed
 gone, another panda, a sick or stale wire, the stock car, another brand) stays critical at once, and a lateral-only
 refusal is unchanged (no alarm either way). Real SelfdriveD and Controls with this car's CarParams; synthetic clock and
 transport (R2's harness, test_mazda_ti_ordinary_long_withdrawal.py)."""
@@ -104,6 +106,74 @@ def test_a_held_gas_postpones_the_bound_until_released(engaged):
     assert not critical(sd, axis), tick
   axis, state, _ = drive(36, **REFUSED)
   assert critical(sd, axis) and not state.enabled
+
+
+# One step inside the wait that makes LAT momentarily not requested (selfdrived's desired_lateral, the wire's request
+# bits) or the wire unusable. Ending the wait there let a genuine refusal that went on escape the bound for good: the
+# LAT term needs lateral active on the previous step, which the refusal keeps off.
+TRANSIENTS = {
+  'driver_pause': {'pause': True},
+  'wire_lat_request_dropped': {'native_request_lat': False},
+  'wire_both_requests_dropped': {'native_request_lat': False, 'native_request_long': False},
+  'ti_steer_fault': {'steer_fault': True},
+  'uncalibrated': {'calibrated': False},
+  'wire_invalid': {'native_valid': False},
+}
+
+
+@pytest.mark.parametrize('transient', TRANSIENTS)
+def test_one_transient_step_inside_the_wait_does_not_end_it(transient):
+  # an unexplained LAT-only refusal from tick 10, one transient step at tick 11, then the same refusal: critical at the
+  # latest 200 ms + one step after the first refused wire, as without the transient (caa35bfac: at tick 10)
+  stack, sd, cs, drive = harness()
+  with stack:
+    first_critical = None
+    for tick in range(10, 12 + BOUND):
+      kw = {**REFUSED, **TRANSIENTS[transient]} if tick == 11 else dict(REFUSED)
+      cs.steerFaultTemporary = kw.pop('steer_fault', False)
+      axis, state, command = drive(tick, **kw)
+      if critical(sd, axis):
+        first_critical = tick
+        break
+    assert first_critical is not None and first_critical <= 11 + BOUND, (transient, first_critical)
+    assert not state.enabled and not command.latActive and not command.longActive and command.cruiseControl.cancel
+
+
+@pytest.mark.parametrize('granted', (False, True), ids=('refused_again', 'granted_again'))
+def test_a_longer_pause_inside_the_wait_is_decided_when_lat_is_requested_again(granted, logged):
+  # the driver pauses steering 10 ms into the wait, for 2 s (the wire stops requesting LAT, so the panda grants nothing):
+  # nothing is decided meanwhile; the first step that requests LAT again decides it
+  stack, sd, cs, drive = harness()
+  with stack:
+    drive(10, **REFUSED)
+    for tick in range(11, 211):
+      axis, state, command = drive(tick, pause=True, native_request_lat=False, allowed=False)
+      assert not critical(sd, axis) and state.enabled and not axis.desiredLateral, tick
+      assert first_ns(sd) == BASE + 10 * TICK
+    axis, state, command = drive(211, **({} if granted else REFUSED))
+    if granted:  # the refusal is gone: steering resumes, the episode is over (remembered for the repeat rule)
+      assert not critical(sd, axis) and state.enabled and axis.lateralActive and command.latActive
+      assert not first_ns(sd) and logged == []
+    else:        # still refused, still unexplained, long past the bound: critical at once
+      assert critical(sd, axis) and not state.enabled and command.cruiseControl.cancel
+      assert logged == [('unconfirmed', 201 * TICK)]
+
+
+def test_a_disengage_inside_the_wait_ends_it():
+  # the driver brakes 20 ms into the wait: openpilot disengages and the wait ends with it, so a later refusal of
+  # lateral-only, not engaged, is not taken for the engaged refusal's run-out bound
+  stack, sd, cs, drive = harness()
+  with stack:
+    drive(10, **REFUSED)
+    cs.brakePressed = True
+    axis, state, command = drive(12, **REFUSED)
+    assert not state.enabled and not critical(sd, axis)
+    cs.brakePressed = False
+    axis, state, command = drive(13, **REFUSED)
+    assert not first_ns(sd)
+    for tick in range(14, 100):
+      axis, state, command = drive(tick, **REFUSED)
+      assert not critical(sd, axis) and not first_ns(sd), tick
 
 
 REPEAT = aol.LAT_WITHDRAWAL_REPEAT_NS // TICK  # steps
