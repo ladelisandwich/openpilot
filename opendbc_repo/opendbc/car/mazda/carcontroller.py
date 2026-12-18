@@ -155,9 +155,11 @@ class CarController(CarControllerBase):
     if self.mrcc_switch.done:
       self.hybrid_arbiter.release_for_mrcc()
 
+    v_ego = CS.out.vEgo
     want = self.hybrid_arbiter.update(self.hybrid_radar.emulating, engaged, CC.longActive, self.hybrid_experimental,
-                                      CS.out.standstill, CS.out.brakePressed, CS.out.gasPressed, CS.out.vEgo, CC.actuators.accel)
-    self.hybrid_radar.update(want, witness, CS.out.canValid, CS.fsc_settled)
+                                      CS.out.standstill, CS.out.brakePressed, CS.out.gasPressed, v_ego, CC.actuators.accel)
+    self.hybrid_radar.update(want, witness, CS.out.canValid, CS.fsc_settled, v_ego=v_ego,
+                             mrcc_unavailable=self.hybrid_arbiter.mrcc_unavailable)
     if self.hybrid_radar.diagnostic is not None:
       can_sends.append(self.hybrid_radar.diagnostic)
 
@@ -196,15 +198,17 @@ class CarController(CarControllerBase):
     self.mrcc_resync.update(self.hybrid_radar.state == RadarMaster.MRCC, engaged, witness,
                             CS.out.brakePressed, CS.out.gasPressed, CS.out.vEgo)
     self.hybrid_arbiter.mrcc_unavailable = self.mrcc_resync.failed
-    # ...and if openpilot may not take it back either (the radar would not stay silent, or the car rejected a
-    # takeover), cancel the cruise: a plain disengage beats coasting with nothing braking, and with the cruise
-    # off the radar is available again for the driver's own SET or RES.
+    # ...and if openpilot may not take it back either (the radar would not stay silent, the car rejected a
+    # takeover, or the takeover has been held back too long and is blocked), cancel the cruise: a plain disengage beats
+    # coasting with nothing braking, and with the cruise off the radar is available again for the driver's own SET or RES.
     self.cancel_stuck_mrcc = (self.mrcc_resync.failed and self.hybrid_radar.state == RadarMaster.MRCC and
                               CS.out.cruiseState.enabled and
-                              (self.hybrid_radar.silence_failed or self.hybrid_arbiter.takeover_rejected))
+                              (self.hybrid_radar.silence_failed or self.hybrid_arbiter.takeover_rejected or
+                               self.hybrid_radar.takeover_blocked))
     if self.cancel_stuck_mrcc and not self.cancel_stuck_mrcc_prev:
       carlog.error({"event": "mazdaHybridCancelStuckMrcc", "silenceFailed": self.hybrid_radar.silence_failed,
-                    "takeoverRejected": self.hybrid_arbiter.takeover_rejected, "vEgo": round(CS.out.vEgo, 2)})
+                    "takeoverRejected": self.hybrid_arbiter.takeover_rejected,
+                    "takeoverBlocked": self.hybrid_radar.takeover_blocked, "vEgo": round(CS.out.vEgo, 2)})
     self.cancel_stuck_mrcc_prev = self.cancel_stuck_mrcc
 
     radar = self.hybrid_radar
@@ -225,7 +229,7 @@ class CarController(CarControllerBase):
       master_active = CS.out.cruiseState.enabled and witness.alive and witness.mrcc_driving
     self._publish_hybrid_master(hybrid_master_status(
       radar.transmitting, self.hybrid_experimental, engaged,
-      takeover_possible=not (radar.silence_failed or self.hybrid_arbiter.takeover_rejected),
+      takeover_possible=not (radar.silence_failed or self.hybrid_arbiter.takeover_rejected or radar.takeover_blocked),
       handback_possible=not (radar.restore_failed or self.mrcc_switch.failed),
       mrcc_warming_up=mrcc_warming_up, master_active=master_active))
 

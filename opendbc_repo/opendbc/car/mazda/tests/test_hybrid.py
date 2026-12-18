@@ -1,10 +1,16 @@
 """Unit tests for the Mazda hybrid longitudinal state machines (opendbc/car/mazda/hybrid.py)."""
+import logging
+
+import pytest
+
 from opendbc.car import uds
+from opendbc.car.carlog import carlog
 from opendbc.car.mazda.hybrid import (CRZ_CTRL_ADDR, CRZ_INFO_ADDR, HEARTBEAT_ADDRS, RADAR_BUS, RADAR_COUNTER_ADDR, RADAR_UDS_ADDR,
                                       HybridArbiter, HybridRadarManager, MrccResync, RadarMaster, RadarWitness,
                                       MrccSwitch, radar_session_msg,
                                       HYBRID_MASTER_ACTIVE, HYBRID_MASTER_EMULATING, HYBRID_MASTER_PENDING, hybrid_master_status)
 from opendbc.car.mazda.longitudinal import accel_cmd_to_accel, accel_to_accel_cmd, build_crz_ctrl, build_crz_info
+from opendbc.car.mazda.tests.emulation_bus import Control, HybridCar, World
 
 STOCK = 0      # src of the stock radar's frames
 ECHO = 128     # src of our own transmitted frames coming back from the panda
@@ -500,3 +506,122 @@ def test_master_active_bit_rides_on_any_state():
   assert hybrid_master_status(True, True, True, True, True, master_active=True) == E | A        # openpilot driving
   assert hybrid_master_status(True, False, True, True, True, master_active=True) == E | P | A   # still driving, switch coming
   assert hybrid_master_status(False, False, False, True, True, mrcc_warming_up=True) == P       # warming up, nobody driving
+
+
+# --- a deferred takeover: 3 s, then blocked until the wish ends ---------------------------------------------------------
+
+class CarlogLines(logging.Handler):
+  def __init__(self):
+    super().__init__()
+    self.events: list[dict] = []
+
+  def emit(self, record):
+    if isinstance(record.msg, dict):
+      self.events.append(record.msg)
+
+
+@pytest.fixture
+def carlog_lines():
+  lines = CarlogLines()
+  carlog.addHandler(lines)
+  yield lines
+  carlog.removeHandler(lines)
+
+
+LIMIT = HybridRadarManager.TAKEOVER_DEFER_LIMIT_FRAMES
+GATES = {'can': {'bus': False}, 'fsc': {'fsc': False}, 'radar': {'alive': False}}
+
+
+def gate_run(m: HybridRadarManager, n: int, want=True, bus=True, fsc=True, alive=True, v=25.0) -> RadarMaster:
+  w = FakeWitness(alive=alive)
+  for _ in range(n):
+    m.update(want, w, bus, fsc, v_ego=v, mrcc_unavailable=False)
+  return m.state
+
+
+@pytest.mark.parametrize('reason', GATES)
+def test_a_held_back_takeover_is_blocked_after_3_s_with_its_reason(reason, carlog_lines):
+  m = HybridRadarManager()
+  assert LIMIT == 300
+  assert gate_run(m, LIMIT - 1, **GATES[reason]) == RadarMaster.MRCC and not m.takeover_blocked
+  assert not [e for e in carlog_lines.events if e['event'] == 'mazdaHybridTakeoverBlocked']
+  gate_run(m, 1, **GATES[reason])
+  assert m.takeover_blocked
+  assert [e for e in carlog_lines.events if e['event'] == 'mazdaHybridTakeoverBlocked'] == [
+    {'event': 'mazdaHybridTakeoverBlocked', 'reason': reason, 'afterS': 3.0, 'mrccUnavailable': False, 'vEgo': 25.0}]
+  # the gate opens while the wish still stands: no takeover, and no second log
+  assert gate_run(m, 2000) == RadarMaster.MRCC and m.diagnostic is None and m.takeover_blocked
+  assert len([e for e in carlog_lines.events if e['event'] == 'mazdaHybridTakeoverBlocked']) == 1
+
+
+def test_a_gate_that_opens_within_3_s_takes_over_as_before():
+  m = HybridRadarManager()
+  assert gate_run(m, LIMIT - 10, fsc=False) == RadarMaster.MRCC
+  assert gate_run(m, 1) == RadarMaster.SILENCING and is_programming(m.diagnostic) and not m.takeover_blocked
+  m = HybridRadarManager()                     # a wish the gate never holds back: at once, as before
+  assert gate_run(m, 1) == RadarMaster.SILENCING
+
+
+def test_the_block_ends_with_the_wish_and_a_new_wish_gets_3_s_again():
+  m = HybridRadarManager()
+  gate_run(m, LIMIT, fsc=False)
+  assert m.takeover_blocked
+  assert gate_run(m, 1, want=False) == RadarMaster.MRCC and not m.takeover_blocked and m.defer_frames == 0
+  assert gate_run(m, LIMIT - 1, fsc=False) == RadarMaster.MRCC and not m.takeover_blocked
+  assert gate_run(m, 1) == RadarMaster.SILENCING
+  m = HybridRadarManager()
+  m.silence_failed = True                      # silence_failed keeps its own latch: nothing is counted or logged
+  assert gate_run(m, 2 * LIMIT, fsc=False) == RadarMaster.MRCC and not m.takeover_blocked and m.defer_frames == 0
+
+
+def blocked_car() -> HybridCar:
+  """MRCC engaged; the driver chooses Experimental while the FSC gate is shut (the car camera's fault)."""
+  c = HybridCar()
+  c.fsc_ok = False
+  c.run(World(v=25.0), Control(accel=0.2), 200)
+  c.experimental = True
+  return c
+
+
+def test_the_icon_pulses_pending_until_the_block_then_shows_mrcc(carlog_lines):
+  c = blocked_car()
+  c.run(World(v=25.0), Control(accel=0.2), HybridArbiter.TAKEOVER_DEBOUNCE_FRAMES + 20)
+  assert c.CI.CC.hybrid_arbiter.want_emulation and not c.CI.CC.hybrid_radar.takeover_blocked
+  assert c.statuses[-1] == HYBRID_MASTER_PENDING | HYBRID_MASTER_ACTIVE     # the choice is still to come
+  c.run(World(v=25.0), Control(accel=0.2), LIMIT)
+  assert c.CI.CC.hybrid_radar.takeover_blocked
+  assert c.statuses[-1] == HYBRID_MASTER_ACTIVE                             # solid MRCC, not pending
+  c.fsc_ok = True                                                           # the camera settles: still MRCC
+  c.run(World(v=25.0), Control(accel=0.2), 500)
+  assert all(m == RadarMaster.MRCC for m in c.masters) and c.CI.CC.hybrid_radar.diagnostic is None
+  assert [e['reason'] for e in carlog_lines.events if e['event'] == 'mazdaHybridTakeoverBlocked'] == ['fsc']
+  # the driver chooses MRCC, then Experimental again: a new wish, which the open gate lets through at once
+  c.experimental = False
+  c.run(World(v=25.0), Control(accel=0.2), 400)
+  assert not c.CI.CC.hybrid_arbiter.want_emulation and not c.CI.CC.hybrid_radar.takeover_blocked
+  c.experimental = True
+  c.run(World(v=25.0), Control(accel=0.2), 200)
+  assert RadarMaster.SILENCING in c.masters
+
+
+def test_a_blocked_takeover_of_an_asleep_mrcc_cancels_the_cruise(carlog_lines):
+  # MrccResync gave up (the radar is in standby after a restart: cruise engaged, nothing brakes) and wants openpilot to
+  # take the radar; the gate holds that takeover back: after 3 s it is blocked, and the cruise is cancelled instead
+  c = HybridCar()
+  c.fsc_ok = False
+  c.run(World(v=25.0), Control(accel=0.2), 100)
+  c.CI.CC.mrcc_resync.failed = True
+  for _ in range(HybridArbiter.DEBOUNCE_FRAMES + LIMIT + 50):
+    c.run(World(v=25.0), Control(accel=0.2))
+    if c.CI.CC.cancel_stuck_mrcc:
+      break
+  cc = c.CI.CC
+  assert cc.hybrid_radar.takeover_blocked and cc.cancel_stuck_mrcc
+  assert [e for e in carlog_lines.events if e['event'] == 'mazdaHybridTakeoverBlocked'][0]['mrccUnavailable'] is True
+  assert [e for e in carlog_lines.events if e['event'] == 'mazdaHybridCancelStuckMrcc'][0]['takeoverBlocked'] is True
+  c.run(World(v=25.0), Control(accel=0.2), 30)
+  assert c.cancel_cycles()                                                  # CANCEL presses go out
+  # without MrccResync's failure a blocked takeover cancels nothing: MRCC is driving
+  c = blocked_car()
+  c.run(World(v=25.0), Control(accel=0.2), HybridArbiter.TAKEOVER_DEBOUNCE_FRAMES + LIMIT + 100)
+  assert c.CI.CC.hybrid_radar.takeover_blocked and not c.CI.CC.cancel_stuck_mrcc and not c.cancel_cycles()

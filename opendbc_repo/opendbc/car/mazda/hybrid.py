@@ -539,6 +539,11 @@ class HybridRadarManager:
   # After a takeover is abandoned mid-request, keep watching this long before calling the radar
   # restored: a programming request that lands late silences it after we stopped looking.
   UNDO_SETTLE_FRAMES = int(round(1.0 / DT_CTRL))
+  # A takeover the gate below holds back (a sick bus, the FSC not settled, no radar to see) waits at most this long. Then it
+  # is blocked until the arbiter's wish ends, so it never fires long after the driver's choice: the FSC gate needs 10 s of
+  # clean camera after the car camera's fault (route 00000050: wishes at 07:41:45.469 and 07:43:52.418 waited 14-18 s, the
+  # icon pulsing "pending", for a takeover into whatever the speed controller held by then).
+  TAKEOVER_DEFER_LIMIT_FRAMES = int(round(3.0 / DT_CTRL))
 
   def __init__(self):
     self.state = RadarMaster.MRCC
@@ -547,6 +552,8 @@ class HybridRadarManager:
     self.restore_from_emulation = False
     self.silence_failed = False   # latched for the drive: stay on MRCC
     self.restore_failed = False   # latched for the drive: keep emulating
+    self.defer_frames = 0         # the arbiter's current wish held back by the gate this long
+    self.takeover_blocked = False  # ... past TAKEOVER_DEFER_LIMIT_FRAMES: no takeover until the wish ends
     self.diagnostic: CanData | None = None
     self.just_took_over = False
     self.just_handed_back = False
@@ -572,16 +579,30 @@ class HybridRadarManager:
     # instead of waiting up to 0.5 s for an absolute frame boundary.
     return self.state_frames % RADAR_UDS_STEP == 0
 
-  def update(self, want_emulation: bool, witness: RadarWitness, bus_healthy: bool, fsc_settled: bool) -> RadarMaster:
+  def update(self, want_emulation: bool, witness: RadarWitness, bus_healthy: bool, fsc_settled: bool, *,
+             v_ego: float = 0., mrcc_unavailable: bool = False) -> RadarMaster:
     self.diagnostic = None
     self.just_took_over = False
     self.just_handed_back = False
 
     if self.state == RadarMaster.MRCC:
-      # Only take over from a radar we can actually see, on a healthy bus, past the FSC's
-      # cold-boot radar check.
-      if want_emulation and bus_healthy and fsc_settled and witness.alive and not self.silence_failed:
-        self._to(RadarMaster.SILENCING, "takeover requested")
+      if not want_emulation:
+        if self.defer_frames:
+          self.defer_frames, self.takeover_blocked = 0, False
+      elif not self.takeover_blocked and not self.silence_failed:
+        # Only take over from a radar we can actually see, on a healthy bus, past the FSC's
+        # cold-boot radar check.
+        held = "can" if not bus_healthy else "fsc" if not fsc_settled else "radar" if not witness.alive else None
+        if held is None:
+          self.defer_frames = 0
+          self._to(RadarMaster.SILENCING, "takeover requested")
+        else:
+          self.defer_frames += 1
+          if self.defer_frames >= self.TAKEOVER_DEFER_LIMIT_FRAMES:
+            self.takeover_blocked = True
+            carlog.warning({"event": "mazdaHybridTakeoverBlocked", "reason": held,
+                            "afterS": round(self.defer_frames * DT_CTRL, 2), "mrccUnavailable": mrcc_unavailable,
+                            "vEgo": round(v_ego, 2)})
 
     if self.state == RadarMaster.SILENCING:
       if self.request_sent and witness.silent and bus_healthy:
