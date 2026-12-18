@@ -31,6 +31,19 @@ def camera_fault(laneinfo_err: bool, laneinfo_fresh: bool, lkas_err1: bool) -> b
   return bool((laneinfo_fresh and laneinfo_err) or lkas_err1)
 
 
+TI_FAULT_STARTUP_NS = 3_000_000_000  # a Torque Interceptor that has sent this long without running is faulted
+
+
+def ti_fault(state: int, viol: int, error: int, ran: bool, since_first_ns: int) -> bool:
+  """The Torque Interceptor (TI_FEEDBACK, bus 1) is not steering: DISCOVER or OFF, or a violation or error code, once it
+  has run, or once it has sent for TI_FAULT_STARTUP_NS without running (its power-up OFF, CAN_TMO for the first frame,
+  lasted 1.00-2.03 s in 73 boots; this catches a TI that stays off from power-up, and a card restart during a fault).
+  DRIVER_OVER (the driver's override: the TI hands over to the driver) and RAMP_DOWN are not faults. The state test comes
+  first, so a running TI costs two comparisons."""
+  return bool((state in (TI_STATE.DISCOVER, TI_STATE.OFF) or viol != 0 or error != 0) and
+              (ran or since_first_ns >= TI_FAULT_STARTUP_NS))
+
+
 class DashboardCameraParser(CANParser):
   def __init__(self, dbc_name):
     super().__init__(dbc_name, [], 2)
@@ -64,7 +77,8 @@ class CarState(CarStateBase):
     self.crz_btns_age_ns = 0
     self.pedals_age_ns = 0
     # the fork's Torque Interceptor with radar emulation: a wheel speed of raw 0xFFFE/0xFFFF reads as the stopped car's
-    # ENGINE_DATA speed (WHEEL_SPEED_INVALID_RAW), and every Torque Interceptor fault is logged (_log_ti_fault)
+    # ENGINE_DATA speed (WHEEL_SPEED_INVALID_RAW), and every Torque Interceptor fault is logged and published as
+    # carState.carFaultedNonCritical (_log_ti_fault)
     ti_re = ti_re_qualified(CP)
     self.hold_invalid_wheel_speeds = ti_re
     self.log_ti_faults = ti_re
@@ -72,6 +86,7 @@ class CarState(CarStateBase):
     self.report_camera_fault = ti_re
     self.camera_fault = False
     self.ti_seen_run = False
+    self.ti_first_ns = 0  # the TI's first frame, its CAN time (0: none yet)
     self.ti_fault_ns: int | None = None
     self.acc_active_last = False
     self.lkas_allowed_speed = False
@@ -118,14 +133,18 @@ class CarState(CarStateBase):
   def fsc_settled(self) -> bool:
     return self.fsc_settled_frames >= CarControllerParams.FSC_SETTLE_FRAMES
 
-  def _log_ti_fault(self, ts_ns: int, v_ego: float, driver_torque: float) -> None:
-    """One carlog when the Torque Interceptor faults (OFF or DISCOVER after it has run, or a violation code) and one when
-    it runs again. Nothing else reports one above about 45 km/h, where steerFaultTemporary (it needs LKAS_BLOCK) is never
-    set: route 0000004f seg 6, 20:07:16.407-47.706, 31 s off with 0x33 TK_WLOAD at 44 mph and no event; the logs had to
-    be decoded from bus 1. Logging only: nothing in control reads it."""
+  def _log_ti_fault(self, ts_ns: int, v_ego: float, driver_torque: float) -> bool:
+    """The Torque Interceptor's fault (ti_fault) for this carState: one carlog when it starts and one when the TI runs
+    again, and the result, which update publishes as carState.carFaultedNonCritical for selfdrived's warning
+    (starpilot/car/mazda/steer_status.py); nothing in control reads it. Nothing else reports a fault while LKAS_BLOCK is
+    clear (above about 30-40 mph while openpilot steers), where steerFaultTemporary (it needs LKAS_BLOCK) is never set:
+    route 0000004f seg 6, 20:07:16.407-47.706, 31 s off with 0x33 TK_WLOAD at 44-60 mph and no event; the logs had to be
+    decoded from bus 1."""
     if ts_ns == 0:
-      return
-    fault = self.ti_seen_run and (self.ti_state in (TI_STATE.DISCOVER, TI_STATE.OFF) or self.ti_violation != 0)
+      return False
+    if not self.ti_first_ns:
+      self.ti_first_ns = ts_ns
+    fault = ti_fault(self.ti_state, self.ti_violation, self.ti_error, self.ti_seen_run, ts_ns - self.ti_first_ns)
     if fault and self.ti_fault_ns is None:
       self.ti_fault_ns = ts_ns
       carlog.warning({"event": "mazdaTiFault", "state": int(self.ti_state), "viol": violation_name(int(self.ti_violation)),
@@ -135,6 +154,7 @@ class CarState(CarStateBase):
       self.ti_fault_ns = None
     if self.ti_state == TI_STATE.RUN:
       self.ti_seen_run = True
+    return fault
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -207,8 +227,9 @@ class CarState(CarStateBase):
 
       ret.steeringPressed = abs(ret.steeringTorque) > LKAS_LIMITS.TI_STEER_THRESHOLD
       self.ti_lkas_allowed = not self.ti_ramp_down and self.ti_state == TI_STATE.RUN
-      if self.log_ti_faults:
-        self._log_ti_fault(cp_body.ts_nanos["TI_FEEDBACK"]["STATE"], ret.vEgo, ret.steeringTorque)
+      # written only when set (a capnp write is not free; the field is False in a new CarState)
+      if self.log_ti_faults and self._log_ti_fault(cp_body.ts_nanos["TI_FEEDBACK"]["STATE"], ret.vEgo, ret.steeringTorque):
+        ret.carFaultedNonCritical = True
     else:
       ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
       ret.steeringPressed = abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD
