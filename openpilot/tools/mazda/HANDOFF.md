@@ -131,14 +131,18 @@ ran before.
   actuators card publishes as carOutput.actuatorsOutput `longControlState off` whenever its ACC master does not follow
   openpilot's accel (MRCC, a takeover still silencing the radar, an undo, the emulated radar's keepalive/standby frames);
   controlsd resets LongControl's PID on such a cycle, as it does when CC.longActive is false (`controlsd.py`: one guarded
-  `elif` after `if not CC.longActive`). CC.longActive, LongControl's state and everything sent are unchanged; carOutput
-  lags one card cycle, so a takeover starts from the stock radar's command (the existing 1.5 s blend) into aTarget with a
-  fresh integral. An unseen carOutput never resets.
+  `elif` after `if not CC.longActive`). CC.longActive, LongControl's state and everything sent while MRCC drives are
+  unchanged; carOutput lags one card cycle, so a takeover starts from the stock radar's command (the existing 1.5 s
+  blend) into aTarget with a fresh integral. The emulating output differs from caa35bfac only by the integral caa35bfac
+  carried into a takeover from MRCC (wound while MRCC drove), until the next common reset: at most 0.034 m/s^2 on the
+  replayed takeovers (50--1..3, 41--8), identical with emulation already running (4f--8). An unseen carOutput never resets.
 - **Takeover limit** (S1b, `hybrid.HybridRadarManager`). A wish the gate holds back (reason `can`, `fsc` or `radar`) is
   blocked after 3.0 s: one carlog `mazdaHybridTakeoverBlocked {reason, afterS, mrccUnavailable, vEgo}`, no takeover
-  while the wish stands (even when the gate opens), cleared when it ends (the driver chooses MRCC, a pedal, a disengage);
-  a new wish gets 3 s again. The icon shows solid MRCC instead of pending while blocked. `cancel_stuck_mrcc` also holds
-  when the blocked wish is MrccResync's (MRCC asleep after a hand-back): the cruise is cancelled rather than left coasting.
+  while the wish stands (even when the gate opens), cleared when it ends: the driver chooses again, the gas held about a
+  second, or more than 2 s disengaged (a quicker re-engage or a 0.5 s gas press keeps it; the judges' runs); a new wish
+  gets 3 s again, and with the gate open the switch then happens at once (e.g. right after the gas is released). The
+  icon shows solid MRCC instead of pending while blocked. `cancel_stuck_mrcc` also holds when the blocked wish is
+  MrccResync's (MRCC asleep after a hand-back): the cruise is cancelled rather than left coasting.
 - **The camera's fault on the companion** (S2a). `carstate.camera_fault` = CAM_LANEINFO ERR_BIT with a CAM_LANEINFO frame
   in the last 1.5 s, or CAM_LKAS ERR_BIT_1; card writes it to `starpilotCarState.lateralAuthorityUnavailable` (an existing
   field, read only by GM code until now; written only when set). steerFault* unchanged.
@@ -147,24 +151,34 @@ ran before.
   denied LAT alone (LONG allowed or not requested), controls_allowed holds in its wire and in pandaStates, the transport is
   healthy and configured, it is the panda that granted the last published active step, MAIN on, D, CAN valid, and the
   camera's fault is shown by the companion paired within 30 ms with selfdrived's carState: at the refused step, or within
-  200 ms of the first refused wire. Unexplained after 200 ms: critical as before (a held pedal postpones it, as R2). An
-  unexplained refusal that ended with LAT granted again leaves 10 s in which the next unexplained one is critical at once,
-  so a refusal that comes and goes faster than the bound cannot dodge it (steering that keeps coming back would not reach
-  the warning's 0.5 s either). After an excused step openpilot stays engaged on gas and brake (no cancel), steering off,
-  and keeps asking for steering, which returns by itself when the camera recovers. selfdrived logs `mazdaCameraLateral`
-  (`confirmed` / `unconfirmed` / `repeated`, afterMs).
+  200 ms of the first refused wire. Unexplained after 200 ms: critical as before (a held pedal postpones it, as R2). Only
+  LAT granted again, the camera's fault or a disengage ends that wait: a step without a usable wire, or with LAT not
+  requested or not wanted (the driver's pause, a TI fault, the wire's request bits dropped for one 10 Hz period), keeps
+  it, and the next step that requests LAT and is refused decides (critical once the 200 ms have run out). An unexplained
+  refusal that ended with LAT granted again leaves 10 s in which the next unexplained one is critical at once, so a
+  refusal that keeps coming back is critical from its second time; one shorter than 200 ms that does not come back
+  within 10 s raises nothing (steering is back before the warning's 0.5 s) and is only logged. After an excused step
+  openpilot stays engaged on gas and brake (no cancel), steering off, and keeps asking for steering, which returns by
+  itself when the camera recovers. selfdrived logs `mazdaCameraLateral` once per episode (`confirmed` / `unconfirmed` /
+  `regranted` / `repeated`, afterMs, vEgo).
 - **Engaged without steering is never silent** (S3, `starpilot/car/mazda/steer_status.py`, from `MazdaSelfdrive.aol_cues`).
   Engaged, lateral wanted and not active for 0.5 s, or at once when steering active within 1 s goes with the camera's
   fault shown: orange "Steering Unavailable / Car Camera: Take the Wheel" ("Take the Wheel" without the camera; the camera
   text holds 1 s past the fault, so it does not flick just before steering returns), Priority.MID, warningSoft and the
   dash's steer-required for the first 2 s, then silent, on screen as long as it lasts. Never with a soft or immediate
-  disable event, never above a safety alert. Steering back for 1 s while engaged: "Steering Assist On". A shorter return
-  keeps the episode (no second sound).
+  disable event and never above a critical or soft-disable alert; as Priority.MID it does cover an orange
+  driver-monitoring prompt that started before it (the red driver-monitoring alert still shows) and LOW alerts (LDW is off
+  on this car). Steering back for 1 s while engaged: "Steering Resumed", with "Brake or CANCEL Ends Steering" while the
+  always-on latch is down, as it is after a camera loss above 7 mph (card drops it at the refused wire; the panda clears
+  its token). The first version said "Steering Assist On", AolCues' word for the latch rising: the opposite of what the
+  next brake does. A shorter return keeps the episode (no second sound).
 - **Lateral-only cues** (S4, same module; AolCues unchanged). The latch dropped while not engaged with the camera's fault
   shown renames AolCues' Off cue to "Car Camera Unavailable", or (a refused startup arm or MAIN press) one "Steering Assist
   Off / Car Camera Unavailable" per camera episode; a latch lost while engaged gets "Steering Assist Off / Cycle MAIN while
-  moving, or press SET" at the next disengage (brake or CANCEL) with steering active within 2 s; the camera's fault clear
-  for 1 s after a lost latch, not engaged: one "Steering Assist Available / Cycle MAIN while moving, or press SET".
+  moving, or press SET" at the next disengage (brake or CANCEL) with steering active within 2 s ("Car Camera Unavailable"
+  as its second line while the fault is still shown); a disengage with no steering in those 2 s (07:44:33's CANCEL) gets
+  no Off cue; the camera's fault clear for 1 s after a lost latch, not engaged, MAIN on, in D: one "Steering Assist
+  Available / Cycle MAIN while moving, or press SET" (engaged at that moment, steering simply returns).
 
 **Constants** (each needs a drive before it is changed).
 
@@ -174,7 +188,7 @@ ran before.
 | After an unexplained refusal granted again, the next unexplained one is critical at once for | `aol.LAT_WITHDRAWAL_REPEAT_NS` | 10 s |
 | The companion paired with selfdrived's carState | `runtime.INTENT_MAX_AGE_NS` (`MazdaSelfdrive.camera_fault`) | 30 ms |
 | CAM_LANEINFO counts while this fresh | `values.CarControllerParams.CAM_LANEINFO_FRESH_T` | 1.5 s |
-| Warning after / at once if steering was on within / sound and dash warning / On cue after | `steer_status.STEER_UNAVAILABLE_NS`, `STEER_LOSS_RECENT_NS`, `STEER_WARNING_SOUND_NS`, `STEER_ON_AFTER_NS` | 0.5 / 1.0 / 2.0 / 1.0 s |
+| Warning after / at once if steering was on within / sound and dash warning / Resumed cue after | `steer_status.STEER_UNAVAILABLE_NS`, `STEER_LOSS_RECENT_NS`, `STEER_WARNING_SOUND_NS`, `STEER_ON_AFTER_NS` | 0.5 / 1.0 / 2.0 / 1.0 s |
 | The camera's fault clear before the Available cue (camera episode end) | `steer_status.CAMERA_CLEAR_NS` | 1.0 s |
 | Deferred takeover limit | `hybrid.HybridRadarManager.TAKEOVER_DEFER_LIMIT_FRAMES` | 3.0 s |
 | Cues (unchanged, the same values in `steer_status`) | `AOL_ON_SECONDS`, `AOL_OFF_SECONDS`, `AOL_OFF_RECENT_NS`, `AOL_CUE_DEFER_NS` | 1.5, 2, 2, 3 s |
@@ -183,22 +197,28 @@ ran before.
 - `takeover_replay.py` (each tree's own controlsd reset statement, the real LongControl and CarController over the logged
   drive; `replays/takeover_*`): caa35bfac reproduces 4f--6 (LongControl within 0.0001 m/s^2 of the logged accel from the
   seed, ACCEL_CMD -2000 at 20:07:00.781 as the device sent it); this build sends +0.08 m/s^2 at the takeover (the stock
-  radar's last command; 0.31 from aTarget on that first frame) blending to -0.20 (aTarget -0.21..-0.24), never lower.
-  52--10..12 with Experimental forced at 12:35:44.512: base -2000 0.28 s after the takeover, this build within 0.18 m/s^2
-  of aTarget to 12:35:52.6. `takeover_equiv.sh`: emulation already running (4f--8 20:09:00-07) identical; after a
-  takeover from MRCC (50--1..3 07:42:10, 07:42:52; 41--8 06:34:50) this build's command is higher by the base's
-  pre-takeover integral (at most 0.034 m/s^2, 33 raw) until the next common reset. 50--2..4 07:43:45-07:44:30: blocked for
-  fsc at 07:43:55.406 and 07:44:20.476 (3.0 s after each wish), every frame sent equal to the base's.
+  radar's last command; 0.31 from aTarget on that first frame) blending to -0.20 (aTarget -0.21..-0.24), never lower until
+  the driver's gas at 20:07:08.6 (after it the replay follows the logged world: -1.285 at 20:07:08.681, the logged
+  aTarget). 52--10..12 with Experimental forced at 12:35:44.512: base -2000 0.28 s after the takeover, this build within
+  0.18 m/s^2 of aTarget to 12:35:52.6 (lowest -0.48, as the plan asked). `takeover_equiv.sh`: emulation already
+  running (4f--8 20:09:00-07) identical; after a takeover from MRCC (50--1..3 07:42:10, 07:42:52; 41--8 06:34:50) this
+  build's command is higher by the base's pre-takeover integral (at most 0.034 m/s^2, 33 raw) until the next common
+  reset. 50--2..4 07:43:45-07:44:30: blocked for fsc at 07:43:55.406 and 07:44:20.476 (3.0 s after each wish), every
+  frame sent equal to the base's.
 - `sd_replay_sf.py` (selfdrived of a tree over the logged messages; `cam_flag` = this build's flag from the logged CAN):
   07:43:33.020 and 07:51:18.319 confirmed at the refused step, no mismatch, engaged with LONG until the logged cruise drop
   the device's own CANCEL caused; the flag from CAM_LKAS alone confirms 07:43:33 17 ms after the refused wire; the base
   reproduces the logged mismatch at .020 / .319. Negative control (50--9, LAT refused from 07:50:00.012, no flag): critical
   at 07:50:00.220 (the base: at once). Route 50 segments 0-4 (`replays/sd_alerts_50_0_4_*`): the camera Off cue at
   07:40:45.821; the warning 07:40:57.196 (sound to .59.205) to the disengage at 07:41:01.946; 07:41:44.256 to steering
-  back at 07:41:57.8, "Steering Assist On" 07:41:58.826; the Off cue at 07:42:24.115 after the disengage chime; the warning
+  back at 07:41:57.8, the return cue 07:41:58.826; the Off cue at 07:42:24.115 after the disengage chime; the warning
   at 07:43:33.016 instead of the mismatch; 07:43:52.346 to the CANCEL at 07:44:33.227; "Steering Assist Available"
   07:45:04.426. Nothing else new. (After 07:43:33.295 the logged world is the device's: its CANCEL dropped the cruise.)
-  `replays_recheck.sh`: the same runs of this build after the 10 s repeat rule print the same.
+  `replays_recheck.sh`: the same runs of this build after the 10 s repeat rule print the same. After the judges' fixes
+  (`logs/tools/sf-fix/replays_fix.sh`, outputs in `sf-fix/replays/`): the same except the return cue, now "Steering
+  Resumed / Brake or CANCEL Ends Steering" at 07:41:58.826 (the latch was down from 07:41:43.818 to 07:42:43.477,
+  `sf/latch_trace_50_0_2.txt`), and the negative control's steps after its critical at 07:50:00.220: the wait now ends
+  at the disengage, so lost_permission is not raised again there (the alert is the same, the authority loss is latched).
 - `cardflag/run.sh` (the real card of this build over 50--0..4, 10, 11; `card_flag_windows.py`): lateralAuthorityUnavailable
   published 07:40:37.993-07:41:57.726, 07:43:33.006-07:45:03.426 and 07:51:18.226-07:52:00.306, 3-4 ms after the
   CAM_LANEINFO ERR_BIT onset and the CAM_LKAS ERR_BIT_1 clear, the same windows as sd_replay_sf's reconstruction; every
@@ -215,23 +235,40 @@ ran before.
   +0.02..+0.29 % (`instr_summary.txt`). The same run with identical code in both copies scatters by up to 0.28 %
   (`instr_summary_aa.txt`). Counted directly: the steering status adds 4,400-5,100 instructions to selfdrived's alert step
   (a frame is about 4.0 M; `aol_cues_instr.txt`); controlsd's carOutput check about 12,700 per frame while openpilot's
-  longitudinal is active (0.42 % of a 3.0 M frame; nothing otherwise and on other cars; `controlsd_hook_instr.txt`).
-  Per frame in us (`cpu/rank_sf.sh`, integrate/rank.sh, 3 reps, 2000 frames, pinned, minimum; caa35bfac in x86-cand-final
-  and in x86-sf-base, the same code twice, against this build): card 735 / 732 / 732 (45--8), 727 / 733 / 735 (4f--3),
-  762 / 763 / 759 (41--6 lateral-only); selfdrived 565 / 570 / 571, 562 / 564 / 564, 619 / 622 / 623. This build is
-  within 2 us of the copy made the same way; the two copies of caa35bfac differ by up to 6 us.
+  longitudinal is active (nothing otherwise and on other cars; `controlsd_hook_instr.txt`). Against real controlsd frames
+  (the judges' `sf-judge-measure/cpu/summary_instr.txt`, 3 reps, minimum): controlsd +5.3k / +12.9k / +15.9k
+  instructions on 45--8 / 4f--3 / 52--11 (MRCC), +0.10 / +0.25 / +0.29 % of 5.1-5.5 M frames, nothing lateral-only
+  (41--6); card +0.01..+0.11 %, selfdrived +0.17..+0.45 %, an A/A copy -0.13..+0.07 %. The first figure here, 0.42 %, was
+  against the harness's 3.0 M frame. Per frame in time, sequential on one pinned core, 6 reps, minimum
+  (`summary_seq_time.txt`): card and controlsd within the A/A scatter (-4.7..+5.3 us), selfdrived +0.6..+5.7 us
+  (+0.1..+1.1 %). (`cpu/rank_sf.sh`'s parallel runs, 3 reps: card 735 / 732 / 732 (45--8), 727 / 733 / 735 (4f--3),
+  762 / 763 / 759 (41--6); selfdrived 565 / 570 / 571, 562 / 564 / 564, 619 / 622 / 623 for caa35bfac in x86-cand-final /
+  in x86-sf-base / this build; parallel runs favour whichever loop finishes last, so the sequential figures stand.) The
+  judges' fixes add nothing per frame: the code they change runs only while an excused refusal's wait is open, or when
+  the Resumed cue is shown.
 - `per_commit_tests.sh`: each commit of the build checked out alone passes its own planned groups.
+- After the judges' fixes (`logs/tools/sf-fix/`): `equiv_fix.sh`, selfdrived of caa35bfac against this build on 52--12,
+  51--2, 52--8, 50--9, 46--2 and 41--8 (engagements, a lateral-only lane change and brake disengage, MRCC engaged,
+  December brake disengages): 0 differing frames on all six. The judges' adversarial cases
+  (`sf-judge-safety/test_judge_sf_safety.py`, `sf-judge-measure/test_zz_judge_gap.py`) are critical by 200 ms + one step
+  for every transient kind (an invalid wire at once, through another path; a held gas at its release); their check that
+  two short refusals 10.75 s apart (150 and 100 ms) leave no trace now finds two `regranted` lines and still no alert.
 
 **Deviations from the owner's ask, said plainly.**
 - A refusal the camera does not explain within 200 ms is still the red TAKE CONTROL / Controls Mismatch with the cruise
-  cancel, up to 200 ms + one step later than before (the panda refuses the steering frames either way).
+  cancel, up to 200 ms + one step later than before (the panda refuses the steering frames either way); if LAT was not
+  requested in that time (the driver's pause, a TI fault), at the first step it is requested and refused again. A single
+  unexplained refusal shorter than 200 ms that does not come back within 10 s raises nothing (logged `regranted`).
 - Steering is not kept through the camera's fault (the panda refuses it; that is firmware, below), and lateral-only does
   not come back by itself after one (the panda's token and boot grant are gone): one Available cue says how.
 - In lateral-only the camera's fault gives a chime cue, not the persistent warning (gas and brake are not engaged).
 - The warning sounds (warningSoft, the dash's steer-required) for 2 s: steering is gone at highway speed. It waits 0.5 s
   except for a camera loss of active steering (normal engagements are acknowledged within 99 ms; the engage chime first).
 - A takeover held back 3 s stays blocked until the wish ends: Experimental chosen during the camera's fault (or within
-  about 10 s of the car camera starting) stays on MRCC until chosen again, a pedal or a re-engagement.
+  about 10 s of the car camera starting) stays on MRCC until chosen again, the gas held about a second, or more than 2 s
+  disengaged; then the switch happens by itself at the next chance (e.g. right after the gas is released). Meanwhile the
+  screen keeps "ACC - Experimental" (the planner follows the choice, `hybrid_buttons.py`): only the solid icon says the
+  car's radar drives.
 - New cues the owner did not list: the refused startup arm or MAIN press names the camera; an Off cue at a disengage after
   the latch was lost while engaged (that is steering-only switching off, which was silent at 07:42:23). At most one each
   per camera episode.
@@ -256,45 +293,113 @@ ran before.
   engaged, or turn them off in lateral-only.
 - Emulation through a camera fault: keep openpilot's longitudinal (this build) or disengage as before (coast).
 - Tunables: the 3 s limit, the 0.5 s warning wait, warningSoft vs promptRepeat, the refused-arm cue at boot.
-- Always On Lateral off on cold mornings is no longer needed.
+- Always On Lateral off on cold mornings is no longer needed to avoid the red alarm. With it off the panda has no AOL
+  policy (`mazda.h`: alternative experience 32), so engaged steering is not gated on the car camera at all and openpilot
+  keeps commanding the TI through the fault (read from the code, never driven: the EPS's LKAS_BLOCK is set then, and
+  TI-only steering with it is untested above 56 mph); and lateral-only is lost.
+- From the judges, not built: drop the warning to Priority.LOW once its 2 s sound ends (so it stops covering an earlier
+  driver-monitoring prompt); keep its sound until the driver's hands are seen (capped at about 4 s) instead of 2 s;
+  announce returning torque at once, or require a re-engage after an excused loss (today steering returns by itself,
+  "Steering Resumed" 1 s later); no Resumed cue when soundd's engage chime already marked the return (an engagement that
+  began in the fault: two sounds, 07:41:57.821 and 07:41:58.826); a one-time "Experimental Unavailable / Car Camera" cue
+  at a blocked takeover; the repeat memory to the end of the engagement instead of 10 s; confirm the excuse on CAM_LKAS
+  ERR_BIT_1 alone (the bit the panda reads; LANEINFO only adds the 19-50 ms lead).
 
-**What the driver will notice.** On a normal day nothing. On a morning when the car's own windshield camera faults:
-"Steering Assist Off / Car Camera Unavailable" instead of "Steering Assist On" at the start, and "Steering Assist
-Available / Cycle MAIN while moving, or press SET" once it is back. Engaging in the fault: the engage chime, then the
-orange "Steering Unavailable / Car Camera: Take the Wheel" with 2 s of warning sound; it stays; gas and brake work; steer
-yourself; when the camera recovers the car steers again and says "Steering Assist On". A fault while it steers: the same
-orange warning at once, no red alarm, the cruise stays. After such an engagement the next brake or CANCEL ends steering
-too and says "Steering Assist Off / Cycle MAIN while moving, or press SET". Experimental by the distance+ long press while
-engaged no longer brakes; in a camera fault the icon pulses up to 3 s and then stays on the car's radar. A red TAKE
-CONTROL still means a real fault: steer, and do not press CANCEL twice (the second press switches MAIN off).
+**The judges' fixes** (three judges: safety and logic, real-world driving, measurement; no requirement rejected; one
+commit each, with tests that fail without it):
+- The camera excuse's 200 ms wait is no longer ended by one step with LAT not requested or not wanted, or without a
+  usable wire (safety, measurement: a genuine refusal that outlasted such a step, e.g. the driver's pause, a TI fault
+  blip or one wire whose request bits dropped, was never critical); it ends only on LAT granted again, the camera's
+  fault or a disengage. The judges' transient cases are critical by 200 ms + one step.
+- An unexplained refusal granted again inside the bound is logged (`mazdaCameraLateral regranted`; safety).
+- Tests pin the excuse's controls_allowed checks, selfdrived's TI_RE gate and the 10 s repeat window (measurement's
+  mutation run found them unpinned).
+- The return cue says "Steering Resumed" ("/ Brake or CANCEL Ends Steering" while the always-on latch is down) instead
+  of "Steering Assist On", AolCues' arm cue, which promised steering through the next brake (real world).
+- This section's corrections: what the excuse can miss, what clears a blocked takeover, the warning's priority, when the
+  Off and Available cues come, the CPU figures against real frames.
+
+**What the driver will notice.** On a normal day nothing new (routes 51 and 52 and the December segments replay with no
+new alert). On a morning when the car's own windshield camera faults:
+- At the start, if the camera is already faulted when steering-only would arm (route 50: about 8 s into the fault):
+  "Steering Assist Off / Car Camera Unavailable" instead of "Steering Assist On". Once the camera has been back 1 s, not
+  engaged, MAIN on and in D: "Steering Assist Available / Cycle MAIN while moving, or press SET"; steering-only does not
+  come back by itself.
+- Engaging during the fault: the engage chime, then about 0.5 s later the orange "Steering Unavailable / Car Camera: Take
+  the Wheel" with 2 s of the soft warning sound and the dash's steer-required. It stays on screen, silent, while gas and
+  brake work: you steer.
+- A fault while it steers: the same orange warning at once, no red alarm, no cruise cancel, MRCC or openpilot keeps gas
+  and brake, provided the car's camera reports its fault within 0.2 s of the panda's refusal (it did within about 10 ms
+  at both route-50 onsets); otherwise it is the red alarm as before. Replayed up to the moment the logged drive diverged
+  (the device's own CANCEL); the 40-90 s after are inferred from the 41 s MRCC engagement at 07:43:51-07:44:33, and
+  there is no drive data for emulation through a fault.
+- When the camera recovers, steering comes back by itself: the orange warning goes at that moment and you may feel the
+  wheel being taken (if you engaged during the fault, the engage chime too); 1 s later "Steering Resumed / Brake or
+  CANCEL Ends Steering". Keep your hands on the wheel during the warning. Replayed for an engagement made inside the
+  fault (07:41:57.8 / 07:41:58.826); for a fault that starts while steering this is expected, not replayed.
+- After such an engagement the next brake or CANCEL ends steering too, and says "Steering Assist Off / Cycle MAIN while
+  moving, or press SET" if it was steering within the 2 s before ("Car Camera Unavailable" as the second line while the
+  fault lasts). A brake or CANCEL while it is not steering (07:44:33) says nothing then; "Steering Assist Available"
+  comes 1 s after the camera recovers.
+- Experimental by the distance+ long press while engaged no longer brakes on its own: it starts from the car radar's
+  last command and blends over 1.5 s into openpilot's plan, which still brakes for a lead (replays: +0.08 then about
+  -0.2 m/s^2 on 4f--6, as low as -0.48 on the route-52 what-if). In a camera fault, or within about 10 s of the car
+  camera starting, the icon pulses up to 3 s and then stays solid on the car's radar while the screen keeps "ACC -
+  Experimental", your choice: trust the solid icon. It stays on MRCC until you choose again, hold the gas about a
+  second, or stay disengaged more than 2 s (a quicker re-engage keeps it on MRCC); then it switches by itself at the next
+  chance, for example when you release the gas.
+- A red TAKE CONTROL still means a real fault: steer, and do not press CANCEL twice (the second press switches MAIN off).
+  For a steering refusal the camera does not explain it now comes up to 0.2 s later (at once if one came and went in the
+  10 s before; if you had paused steering, when steering is asked for again); a single one shorter than 0.2 s raises
+  nothing and is only logged.
 
 **First drive** (a cold morning if possible, the car parked outside overnight):
-1. MAIN on at the start: "Steering Assist On" about 1 s after 10 mph with a healthy camera (unchanged), or the camera cues.
-2. If the camera faults while engaged: the orange warning, no red alarm, the cruise stays, steering comes back by itself.
+1. MAIN on at the start: "Steering Assist On" about 1 s after 10 mph with a healthy camera (unchanged), or the camera cues
+   (Off at the arm if the camera is faulted then, Available 1 s after it recovers).
+2. If the camera faults while engaged: the orange warning with 2 s of sound, no red alarm, the cruise stays; steering
+   comes back by itself, then "Steering Resumed / Brake or CANCEL Ends Steering"; the next brake ends steering with
+   "Steering Assist Off / Cycle MAIN while moving, or press SET".
 3. A brake and a single CANCEL while engaged on a normal stretch: the disengage chime, steering continues (unchanged).
 4. Optional (the replays cover it): an empty road, foot near the gas, engaged on MRCC for a minute, long-press distance+:
-   the switch to Experimental must not brake.
+   the switch to Experimental must not brake on its own.
 5. Back home: `sf/cam_bits_scan.py` for camera episodes, `sf/latch_trace.py` around them; selfdriveState alertType
    `mazdaSteerUnavailable/warning` only inside camera episodes while engaged without steering; no controlsMismatch while
    moving; `controlsState.uiAccelCmd` within +-0.05 while MRCC drives engaged; carlog `mazdaHybridTakeoverBlocked` and
-   `mazdaCameraLateral` and their reasons; `event_scan.py` for the disengage causes; procLog card at most about 55 %,
-   selfdrived about 47 %.
+   cloudlog `mazdaCameraLateral` (`confirmed` / `unconfirmed` / `regranted` / `repeated`) with their reasons (any
+   `regranted` or `unconfirmed` outside a camera episode is a refusal the camera did not explain: look at it);
+   `event_scan.py` for the disengage causes; procLog card at most about 55 %, selfdrived about 47 %.
 6. Note what the car's dash showed during a camera fault and the windshield's state (frost, fog).
 
 **Known gaps.**
 - Why the camera faults, and how often (2 of 9 morning rlog routes, 0 of 19 others).
 - A camera refusal the host sees only after 200 ms (never seen: the flag led the wire at both onsets) stays critical.
+- An unexplained LAT-only refusal shorter than 200 ms that does not come back within 10 s raises no alarm and no alert,
+  only `mazdaCameraLateral regranted` (never seen: every engaged LAT refusal in 113 AOL-era rlogs came with the camera's
+  fault, one of them 10 ms before its CAM_LKAS frame; the judges' `sf-judge-measure/wire_req_gap_scan.txt`).
 - A CANCEL mapped to an always-on lateral action that drops the latch while engaged is the driver's (no Off cue); an
   unmapped CANCEL keeps the latch as before.
+- A camera fault that starts and clears while in P or with MAIN off clears the panda's boot grant with no cue: no
+  "Steering Assist On" at the start and no Off or Available cue (route 00000009, 11-25 08:35; as in caa35bfac).
+- A camera fault that starts during a takeover's SILENCING (about 0.1-0.5 s) no longer aborts the takeover as caa35bfac's
+  disengage did; emulation then starts with the FSC unsettled (inferred from hybrid.py, a small window).
+- The 40-90 s after an engaged onset cannot be replayed (the device's own CANCEL changed the logged world at .247 /
+  .357); the closest real evidence is the 41 s MRCC engagement at 07:43:51-07:44:33. The harness covers 10 s.
 - The zero-speed build (`sp7-zero-speed`, 6bc099527) rebases onto this build with only prebuilt.json conflicting in its
   code commits (simulated commit by commit with `git merge-tree`), plus this HANDOFF, whose December paragraphs both
   rewrite: that merge is manual. Its Off cue text ("Cycle MAIN or press SET") goes into `steer_status.REARM_HINT` too.
-- controlsd's carOutput read costs about 12,700 instructions per engaged frame on the PC (two pycapnp field reads), about
-  0.4 % of a controlsd frame; pycapnp's `_get` would halve it but is a private API, not used in a control loop here.
-- R2's LONG excuse (December) ends its episode when LONG is granted again and has no repeat rule, unlike the LAT one here.
-- Dom's full AOL suite ran on this build before the 10 s repeat rule (the 28 baseline reds, `sf/aolfull.*`); after it,
-  the Mazda cases (aol-mazda) and the other planned groups.
-
+  After it, re-run test_steer_status.py, `sf-fix/replays_fix.sh` (the S4 cues) and the selfdrived equivalence: zs keeps
+  the latch through standstill refusals and adds standstill and lateral-only states.
+- controlsd's carOutput read costs 5-16k instructions per engaged frame on the PC (two pycapnp field reads), 0.10-0.29 %
+  of a real controlsd frame, above the spec's 0.2 % target on 4f--3 and under MRCC; pycapnp's `_get` would halve it
+  but is a private API, not used in a control loop here.
+- R2's LONG excuse (December) ends its episode when LONG is granted again and has no repeat rule, and its wait also
+  ends on a step with LONG not requested (`aol.long_withdrawal_unconfirmed`), the gap fixed here for LAT; not changed.
+- Dom's full AOL suite ran at c299732b1 (13,522 passed and the 28 baseline reds, `sf/aolfull2.*`). The judges' fixes
+  after it change only code behind selfdrived's TI_RE gate and in steer_status; the planned groups ran at the final head.
+- Test gaps the judges' mutation run left (`sf-judge-measure/mutants.log`): the excuse's wire-time, transport-native and
+  one-owner guards (critical through other selfdrived paths, not pinned alone), its LONG-allowed guard (the transport
+  check covers it), a refusal starting under a driver override, the takeover's defer count at a takeover start (S1b),
+  the once-per-episode camera cue (S4).
 
 ## The December build: always-on lateral whenever MAIN is on, half the AOL CPU, the radar emulation fixes (2026-12-15)
 
