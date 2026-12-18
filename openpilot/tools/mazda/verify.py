@@ -161,7 +161,7 @@ RULES: tuple[Rule, ...] = (
   Rule(('openpilot/starpilot/car/mazda/wipers.py',), ('modeld',)),
   Rule(('openpilot/starpilot/car/mazda/card_hooks.py', 'openpilot/starpilot/car/mazda/low_set_speed.py',
         'openpilot/starpilot/car/mazda/ti_startup.py'), ('card', 'cruise')),
-  Rule(('openpilot/starpilot/car/mazda/selfdrive_hooks.py',), ('selfdrived',)),
+  Rule(('openpilot/starpilot/car/mazda/selfdrive_hooks.py', 'openpilot/starpilot/car/mazda/steer_status.py'), ('selfdrived',)),
   Rule(('openpilot/starpilot/car/mazda/dashboard.py',), ('opendbc-mazda',)),
   Rule(('openpilot/starpilot/car/mazda/aol.py',), ('aol-mazda', 'opendbc-mazda')),
   Rule(('openpilot/starpilot/aol/*.py',), ('aol-mazda', 'starpilot-mazda', 'selfdrived', 'card'),
@@ -169,7 +169,8 @@ RULES: tuple[Rule, ...] = (
   Rule(('openpilot/selfdrive/car/card.py',), ('card', 'starpilot-mazda', 'aol-mazda')),
   Rule(('openpilot/selfdrive/car/cruise.py',), ('cruise', 'starpilot-mazda')),
   Rule(('openpilot/selfdrive/controls/controlsd.py',), ('lateral-ti', 'starpilot-mazda'),
-       note="controlsd's fork hook is steer_limit (starpilot/lateral/steer_limit.py, test_steer_limit.py in lateral-ti)"),
+       note="controlsd's fork hooks are steer_limit (starpilot/lateral/steer_limit.py, test_steer_limit.py in lateral-ti) and " +
+            'long_master (starpilot/car/mazda/long_master.py, test_long_master.py in starpilot-mazda)'),
   Rule(('openpilot/selfdrive/controls/lib/latcontrol_torque.py',), ('lateral-ti', 'starpilot-lateral')),
   Rule(('openpilot/selfdrive/controls/tests/test_latcontrol_mazda_ti.py',), ('lateral-ti',)),
   Rule(('openpilot/selfdrive/locationd/torqued.py',), ('torqued', 'starpilot-lateral')),
