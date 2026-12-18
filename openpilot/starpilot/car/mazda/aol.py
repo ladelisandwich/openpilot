@@ -100,6 +100,10 @@ def long_withdrawal_unconfirmed(sd, native, requested, now_ns) -> bool:
 # Controls Mismatch, openpilot stays engaged on gas and brake, and steering returns when the panda grants it again.
 # Unexplained after the bound it is lost permission again (critical), at most this much later than before.
 LAT_WITHDRAWAL_CONFIRM_NS = 200_000_000
+# A denial the camera did not explain that ended with LAT granted again inside the bound leaves no excuse for this long:
+# the next unexplained one is critical at once, as before the excuse. Otherwise a genuine refusal that comes and goes
+# faster than the bound would never reach it, and steering that keeps coming back never reaches steer_status' 0.5 s.
+LAT_WITHDRAWAL_REPEAT_NS = 10_000_000_000
 
 
 def _lateral_withdrawal_log(sd, stage, after_ns, v_ego):
@@ -112,7 +116,8 @@ def lateral_withdrawal_excused(sd, CS, native, now_ns, *, camera) -> bool:
   asked for), with controls_allowed in its own wire and in pandaStates, the healthy configured panda that granted the
   last published active step, MAIN on, in D, valid CAN. Excused when the car camera's fault is shown (`camera`: the
   episode ends, confirmed), or for at most LAT_WITHDRAWAL_CONFIRM_NS from the first denied wire while it is not yet
-  (lateral_withdrawal_unconfirmed takes over from the next step). Anything else stays critical at once."""
+  (lateral_withdrawal_unconfirmed takes over from the next step), unless an unexplained one was granted again within
+  LAT_WITHDRAWAL_REPEAT_NS. Anything else stays critical at once."""
   from openpilot.starpilot.aol.transport_pause import _configured_transport_native
   try:
     owners = [index for index, config in enumerate(sd.CP.safetyConfigs)
@@ -142,6 +147,10 @@ def lateral_withdrawal_excused(sd, CS, native, now_ns, *, camera) -> bool:
     sd._mazda_lat_withdrawal_first_ns = 0
     _lateral_withdrawal_log(sd, 'confirmed', now_ns - first if first else 0, CS.vEgo)
     return True
+  regranted = getattr(sd, '_mazda_lat_withdrawal_regranted_ns', 0)
+  if not first and regranted and now_ns - regranted <= LAT_WITHDRAWAL_REPEAT_NS:
+    _lateral_withdrawal_log(sd, 'repeated', now_ns - regranted, CS.vEgo)
+    return False
   first = first or int(native.observedMonoTime)
   sd._mazda_lat_withdrawal_first_ns = first
   return 0 < first <= now_ns and now_ns - first <= LAT_WITHDRAWAL_CONFIRM_NS
@@ -151,12 +160,14 @@ def lateral_withdrawal_unconfirmed(sd, native, requested, now_ns, *, camera, v_e
   """selfdrived, every step while an excused denial waits for the camera: lost permission (critical, as before the
   excuse) once it is still unexplained after LAT_WITHDRAWAL_CONFIRM_NS. selfdrived drops lateral on the excused step, so
   the LAT term, which needs lateral active on the previous step, cannot see the bound run out; this does. The episode
-  ends with the camera's fault shown (confirmed), the native gone, LAT allowed again or no longer requested by the
-  wire, or selfdrived no longer wanting LAT."""
+  ends with the camera's fault shown (confirmed), the native gone, LAT allowed again (before the camera explained it:
+  remembered for LAT_WITHDRAWAL_REPEAT_NS) or no longer requested by the wire, or selfdrived no longer wanting LAT."""
   first = getattr(sd, '_mazda_lat_withdrawal_first_ns', 0)
   if not first:
     return False
   if native is None or native.lateralAllowed or not native.requestedLateral or not requested.desired_lateral:
+    if native is not None and native.lateralAllowed and not camera:
+      sd._mazda_lat_withdrawal_regranted_ns = now_ns
     sd._mazda_lat_withdrawal_first_ns = 0
     return False
   if camera:

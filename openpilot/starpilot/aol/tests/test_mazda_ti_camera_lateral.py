@@ -6,10 +6,12 @@ On route 00000050 that refusal raised "TAKE CONTROL IMMEDIATELY / Controls Misma
 cruise twice (07:43:33 under emulation: the wire's refusal .012, the CAM_LKAS frame .022, the mismatch .020; 07:51:18 under
 MRCC). card publishes the fault on starpilotCarState (lateralAuthorityUnavailable); a LAT-only refusal it shows at the
 refused step, or within 200 ms of the first refused wire, keeps openpilot engaged on gas and brake with steering off and
-no cancel; still unexplained after 200 ms it is critical as before. Every other refusal (LONG too, controls_allowed
+no cancel; still unexplained after 200 ms it is critical as before, and so is an unexplained one within 10 s of an
+unexplained one that ended with LAT granted again. Every other refusal (LONG too, controls_allowed
 gone, another panda, a sick or stale wire, the stock car, another brand) stays critical at once, and a lateral-only
 refusal is unchanged (no alarm either way). Real SelfdriveD and Controls with this car's CarParams; synthetic clock and
 transport (R2's harness, test_mazda_ti_ordinary_long_withdrawal.py)."""
+from contextlib import contextmanager
 from types import SimpleNamespace as NS
 
 import pytest
@@ -104,18 +106,48 @@ def test_a_held_gas_postpones_the_bound_until_released(engaged):
   assert critical(sd, axis) and not state.enabled
 
 
-def test_lat_allowed_again_ends_the_episode_and_a_new_refusal_gets_a_fresh_bound(engaged):
-  sd, cs, drive = engaged
-  drive(10, **REFUSED)
-  assert first_ns(sd) == BASE + 10 * TICK
-  axis, state, command = drive(11)  # granted again before the camera showed anything
-  assert not first_ns(sd) and state.enabled and not critical(sd, axis)
-  for tick in range(12, 60):
-    axis, state, command = drive(tick)
-    assert axis.lateralActive and state.enabled
-  axis, state, command = drive(60, **REFUSED)
-  assert_engaged_without_steering(sd, axis, state, command)
-  assert first_ns(sd) == BASE + 60 * TICK
+REPEAT = aol.LAT_WITHDRAWAL_REPEAT_NS // TICK  # steps
+
+
+@contextmanager
+def regranted():
+  """A LAT-only refusal nothing explained (tick 10), granted again before the camera showed anything (tick 11)."""
+  stack, sd, cs, drive = harness()
+  with stack:
+    drive(10, **REFUSED)
+    assert first_ns(sd) == BASE + 10 * TICK
+    axis, state, command = drive(11)
+    assert not first_ns(sd) and state.enabled and not critical(sd, axis)
+    yield sd, drive
+
+
+def test_lat_allowed_again_ends_the_episode_and_the_same_refusal_again_is_critical_at_once(logged):
+  # a genuine refusal that comes and goes faster than the bound would never reach it (and steering that keeps coming
+  # back never reaches steer_status' 0.5 s): within 10 s of the grant coming back the next unexplained one is critical
+  with regranted() as (sd, drive):
+    for tick in range(12, 60):
+      axis, state, command = drive(tick)
+      assert axis.lateralActive and state.enabled
+    axis, state, command = drive(60, **REFUSED)
+    assert str(axis.faultReason) == 'critical' and EventName.controlsMismatch in sd.events.names
+    assert not state.enabled and not command.latActive and command.cruiseControl.cancel  # as on caa35bfac
+    assert not first_ns(sd) and logged == [('repeated', 49 * TICK)]
+
+
+def test_after_10_s_a_new_refusal_gets_a_fresh_bound_and_the_camera_is_excused_any_time():
+  with regranted() as (sd, drive):
+    for tick in range(12, 12 + REPEAT):
+      axis, state, command = drive(tick)
+      assert axis.lateralActive and state.enabled
+    axis, state, command = drive(12 + REPEAT, **REFUSED)  # 10.01 s after the grant came back
+    assert_engaged_without_steering(sd, axis, state, command)
+    assert first_ns(sd) == BASE + (12 + REPEAT) * TICK
+  with regranted() as (sd, drive):
+    for tick in range(12, 60):
+      drive(tick)
+    axis, state, command = drive(60, authority_unavailable=True, **REFUSED)  # the car camera's fault explains this one
+    assert_engaged_without_steering(sd, axis, state, command)
+    assert not first_ns(sd)
 
 
 GUARDS = ('long_denied_too', 'controls_allowed_0', 'serial_change', 'stale_wire', 'rx_invalid', 'heartbeat_lost',
