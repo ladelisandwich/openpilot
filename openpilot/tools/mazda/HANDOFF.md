@@ -109,6 +109,17 @@ driver notes: the speed band, what can still disengage during a dropout, prompts
 inside a dropout, the reason for the debounce, the equivalence's warm-up). No code changed after ffbe26ea1. Their
 optional ideas are owner decisions below.
 
+**After the final judges** (two, at 5957e4b67: safety and process, and a real-world ride-along of the next drives;
+`logs/tools/td-final-safety-1`, `td-final-realworld-1`): both approve, no blocker. Each re-ran the checks, the tests and
+the replays in its own copy (4f--6 identical to the millisecond; 42--12, 45--15/16 and two ordinary 12-17 windows
+identical to b9d564bdd; what-ifs on 45--13, 4f--7/8 and 50--1 with engagement and axes equal to b9d564bdd at every
+step). Their corrections, all to the driver notes, are in this section: the comma screen is off while driving (the
+warning is heard, not seen); a lane-keep block shorter than 3 s gives gas, brake and steering back by itself; "hands on"
+means steering torque, not resting hands; the slowdown way into the low-speed alarm; the blind-spot alerts in the first
+2 s; the cues that wait behind the banner and are dropped; "Steering Resumed" waits behind other alerts; WARNING alerts
+show only while engaged; the TI's reset key for a class 1 code; the CPU reference; the 41--6 precedent for the dash bits
+in steering-only.
+
 **What the logs showed.**
 - The TI drops out with VIOL 0x33 TK_WLOAD (class 2): OFF with the code about 29.3 s, OFF without it 2 s, then RUN:
   31.1-31.9 s in all. 18 on record: 2 in October (route 28), 10 on 11-09 (route 99, 13 min), 6 on 12-11..13 (routes 42,
@@ -161,14 +172,17 @@ optional ideas are owner decisions below.
   sounds once. Never while steering is withdrawn (wherever LKAS_BLOCK is set: the existing alarm speaks). With the car
   camera's fault S3 speaks (steering is refused), and S3's "Steering Resumed" waits behind this warning and is dropped
   while steering is still reduced. aol_cues calls it only when it has something to do (an episode or its debounce open,
-  or steering with the flag set) and reads the flag with the carState reader's own getter (`CS._get`, as Dom's
-  `pandad_api_impl` reads every CAN frame; attribute access would cost 2.6k instructions more per steering frame, +5.6k
-  against +3.0k in the measurement judge's runs). Warn only: it adds and retires an alert; no event, no engagement,
+  or steering with the flag set) and reads the flag with the carState reader's own getter (`CS._get`, which attribute
+  access itself goes through; Dom's `pandad_api_impl` likewise reads every CAN frame through a reader getter,
+  `_get_by_field`; attribute access would cost 2.6k instructions more per steering frame, +5.6k against +3.0k in the
+  measurement judge's runs). Warn only: it adds and retires an alert; no event, no engagement,
   axis, latch, gas, brake or torque change. The one output to the car is the HUD steer-required bits (CAM_LANEINFO,
   every 0.5 s) for the 2 s of the sound, as S3's warning and steerSaturated set them when engaged; in steering-only at
   speed neither of those shows, so the bits are new there. The EPS ignored such bits inside the 4f--6 dropout, engaged
   (steerSaturated's, 20:07:27.503-29.003): LKAS_EFFECTIVE/LKAS_REQUEST 0.89 before and during, 0.88 after, no LKAS_BLOCK
-  frame (`td-judge-safety/hud_eps_check.txt`); in steering-only untested.
+  frame (`td-judge-safety/hud_eps_check.txt`). In steering-only one logged precedent: 41--6 06:33:14.083-18.730 at
+  59-68 mph, not engaged, CAM_LANEINFO carried the bits for about 4.7 s during a selfdrivedLagging alert, LKAS_BLOCK 0
+  on all 389 frames through 3 s after (`td-final-realworld-1/hud_latonly.txt`).
 
 **Constants** (each needs a drive before it is changed)
 
@@ -258,11 +272,33 @@ read (known gaps there): here it is the alert path, and Dom's own CAN conversion
   key.
 - LKAS_BLOCK during a TI fault (pre-existing, not only at low speed): every LKAS_BLOCK frame is then steerFaultTemporary
   (`carstate.py`), and engaged with no steering torque from the driver in the last 1.5 s that is steerTempUnavailable's
-  soft disable (`car_events.py`), which on this AOL car ends gas, brake and steering: 42--12 at 4 mph
-  (12:13:49.265-50.755); 45--13 at 56 mph with a dropout injected (a logged 3 s block): "TAKE CONTROL IMMEDIATELY"
-  06:38:41.854, critical 44.364, disengaged 45.864, identical in b9d564bdd. With torque in the last 1.5 s it is the
-  softer steerTempUnavailableSilent (no disengage). Keep it, or warn there too (a separate build: steerTempUnavailable's
-  path).
+  soft disable (`car_events.py`), which on this AOL car suspends gas, brake and steering while the block lasts and
+  disengages once it has lasted 3 s (`state.py` SOFT_DISABLE_TIME). A shorter block gives them back by itself, still
+  engaged, while "TAKE CONTROL IMMEDIATELY" stays on screen about 2 s more (the final judges' 45--13 what-if with a 0.5
+  s block: stopped 06:38:41.854, all back 42.354 with no driver input, text to 43.863; identical in b9d564bdd). 42--12
+  at 4 mph (12:13:49.265-50.755); 45--13 at 56 mph with a dropout injected over the logged 3.07 s block: "TAKE CONTROL
+  IMMEDIATELY" 06:38:41.854, critical 44.364, disengaged 45.864, identical in b9d564bdd. Steering torque means the TI's
+  reading above 6 (`values.py` TI_STEER_THRESHOLD; resting hands read 3-4): with such an input in the last 1.5 s it is
+  the softer steerTempUnavailableSilent (gas and brake kept, no disengage; the 50--1 what-if 07:41:58.815), and a driver
+  already steering when the block starts gets no alert while still steering. The usual way into it is slowing down
+  during the ~31 s outage (traffic, an exit): the 4f--7/8 what-if, a dropout at 65 mph, then at 20:08:51.453 (27.7 mph,
+  no driver torque for 8.9 s, about 9 s before the logged stop) "TAKE CONTROL IMMEDIATELY" ended gas and brake while the
+  car was slowing for the stop, disengaged 20:08:55.463; identical in b9d564bdd. Keep it, or warn there too (a separate
+  build: steerTempUnavailable's path).
+- The comma screen: TurnOffCommaScreen is 1 on the device (initData of routes 45, 4f, 50, 51, 52), and the screen wakes
+  by itself only for critical alerts (`selfdrive/ui/ui_state.py`, the auto_screen_off line; 10 s onroad timeout). It was
+  on for 3.7 % of the logged steering time, after taps. So this warning, like S3's and "Turn Exceeds Steering Limit",
+  reaches the driver as 2 s of warningSoft (soundd plays it whatever the screen does) and the dash's steer-required; the
+  banner only after a tap (it stays up the whole outage); "Steering Resumed" as a beep. Options: wake the screen for the
+  2 s sound phase of `mazdaTiDropout/warning` and `mazdaSteerUnavailable/warning` (ui_state treats them like critical:
+  clear `_screen_off`, reset the interaction timeout; gated by alert type; a test in
+  `selfdrive/ui/tests/test_display_preferences.py`), or the owner turns Turn Off Comma Screen off.
+- With the screen dark, a TI that stays off (class 1) sounds once and its later re-shows are silent and unseen. A sound
+  at each new engagement inside an episode (SPEC-TD Appendix C, declined in the design) is a tunable for this owner.
+- The car camera's fault and a TI fault together: S3's latch-down hint ("Brake or CANCEL Ends Steering" after the
+  camera's Resumed) waits behind the banner and is dropped; it shows only with the TI's own Resumed (the 50--1
+  what-if: b9d564bdd's at 07:42:01.756, the banner instead here). Option: LATCH_DOWN_TEXT as the banner's second line
+  while the latch is down.
 - T3, the clean TI return: after a fault only (never after DRIVER_OVER or RAMP_DOWN), restart the TI channel from 0 at
   10 counts per frame up to the stock command, TiCeilingGuard unchanged, its own commit with a test of a return at 700.
   Not built: no jolt at nine engaged returns, and a ramp would hold back up to 0.7 s of authority in a pinned curve.
@@ -288,48 +324,70 @@ read (known gaps there): here it is the alert path, and Dom's own CAN conversion
     1.5 M frames.
 - Disengaging on a dropout stays declined.
 
-**What the driver will notice.** On a normal day nothing new (no flag and no new alert on any AOL-era segment without a
-TI fault). If the TI drops out while openpilot steers above about 45 mph (engaged or steering-only): about half a second
-later an orange "Steering Reduced / Torque Interceptor Fault: Keep Hands On" with 2 s of the soft warning sound and the
-dash's steer-required warning, then the orange banner stays, silent, for the roughly 31 s the TI takes to recover.
-openpilot keeps steering, but only with the car's own lane-keep strength (in 4f--6 roughly 1.8-1.9 m/s^2 of cornering at
-53-59 mph with the hands off, where the curve asked for up to 3), so hold the wheel and take over in curves. After the
-banner's first 2 s, "Take Control / Turn Exceeds Steering Limit" (engaged only), driver-monitoring and lane-change
-prompts show over it; during those 2 s the banner and its sound cover "Turn Exceeds Steering Limit" or a lane-change
-prompt that starts then (it shows when the 2 s are up) and a driver-monitoring prompt already on screen. In
-steering-only the banner is the only cue in a curve, and its 2 s of dash steer-required warning are new there. A brake
-or an engagement inside the first 2 s plays its chime for about 0.2 s, then the warning sound comes back until the 2 s
-are up. About a second after the TI is back: "Steering Resumed" (with "Brake or CANCEL Ends Steering" if the always-on
-latch is down). If it drops again within a second the banner simply continues (no new sound); a new outage later sounds
-once more.
+**What the driver will notice.** First, the screen: Turn Off Comma Screen is on, so the comma screen is dark while
+driving and wakes by itself only for critical alerts. This warning is therefore heard, not seen: 2 s of the soft warning
+sound and the car's own dash hands-on request. The orange banner shows only after a tap on the screen (it stays up for
+the whole outage, so a tap shows it), and "Steering Resumed" is just a beep. b9d564bdd's "Steering Unavailable" warning
+and "Turn Exceeds Steering Limit" already work this way (owner decision: wake the screen for it).
+
+On a normal day nothing new (no flag and no new alert on any AOL-era segment without a TI fault). If the TI drops out
+while openpilot steers above about 45 mph (engaged or steering-only): about half a second later an orange "Steering
+Reduced / Torque Interceptor Fault: Keep Hands On" with 2 s of the soft warning sound and the dash's steer-required
+warning, then the banner stays, silent, for the roughly 31 s the TI takes to recover. openpilot keeps steering, but only
+with the car's own lane-keep strength (in 4f--6 roughly 1.8-1.9 m/s^2 of cornering at 53-59 mph with the hands off,
+where the curve asked for up to 3), so hold the wheel and take over in curves. After the banner's first 2 s, "Take
+Control / Turn Exceeds Steering Limit", driver-monitoring and lane-change prompts show over it (with the screen dark,
+their sounds); these are WARNING alerts, shown only while engaged (`state.py`), so in steering-only none of them appear
+and the banner is the only cue. During its first 2 s the banner and its sound cover a LOW alert that starts then ("Turn
+Exceeds Steering Limit", a lane-change prompt, "Car Detected in Blindspot" or StarPilot's blind-spot advisory; openpilot
+still blocks the lane change and the mirror lights still show), which shows when the 2 s are up only if it is still
+active then, and a driver-monitoring prompt already on screen. In steering-only its 2 s of dash steer-required warning
+are new (one harmless precedent, 41--6). A brake or an engagement inside the first 2 s plays its chime for about 0.2 s,
+then the warning sound comes back until the 2 s are up. About a second after the TI is back: "Steering Resumed" (with
+"Brake or CANCEL Ends Steering" if the always-on latch is down); it waits behind any alert on screen, for at most 3 s,
+then it is dropped. If the TI drops again within a second the banner simply continues (no new sound); a new outage later
+sounds once more. Every existing alarm still fires, but during a dropout some show late or not at all: in the banner's
+first 2 s the LOW alerts above, a driver-monitoring prompt already up and the rest of a soft-disable alert whose event
+has just ended; while the banner is up, AolCues' "Steering Assist On" after a MAIN re-arm and S3's "Steering Resumed /
+Brake or CANCEL Ends Steering" after a car-camera fault wait behind it and are dropped (with the screen dark, their
+beeps too). No critical, disable or HIGH alert is affected (zero displaced in the final safety judge's forced-flag
+replays).
 
 The warning itself never disengages, cancels or blocks anything. But while the TI is out, the car's own lane-keep block
 (LKAS_BLOCK) still brings the existing alarm instead of the banner, and there steering really stops: always below about
 25 mph, part of the time between about 25 and 45 mph (on 5-88 % of steering frames, more the slower, so the banner and
 the alarm can alternate), and rarely at highway speed (a 3 s block at 56 mph is on record, 12-12 06:38:41). Engaged, if
 you have not turned the wheel in the last 1.5 s, that alarm is "TAKE CONTROL IMMEDIATELY / Steering Assist Temporarily
-Unavailable", which ends gas, brake and steering (engage again afterwards); if you turned it within the last 1.5 s it is
-only the softer "Steering Assist Temporarily Unavailable". Keeping your hands on the wheel, as the banner says, avoids
-the harsh version. In steering-only it is "Steering Assist Temporarily Unavailable"; in the judges' replays such a block
-also dropped the always-on latch (unconfirmed on the car), so after the TI recovers steering-only may need MAIN cycled,
-or SET.
+Unavailable": gas, brake and steering stop for as long as the block lasts. A block of 3 s or more disengages (engage
+again afterwards); a shorter one gives them back by itself while the alarm text stays up about 2 s. Exactly as on
+b9d564bdd. If you turned the wheel within the last 1.5 s it is only the softer "Steering Assist Temporarily Unavailable"
+and gas and brake stay on. Only steering torque counts: the TI's torque reading must exceed 6, and resting hands read
+about 4, so it takes a slight turn of the wheel, not just hands resting on it. The usual way into that alarm is slowing
+down during the ~31 s outage (traffic, an exit): at about 25-28 mph with no steering torque, "TAKE CONTROL IMMEDIATELY"
+ends gas and brake while the car may be braking for a stop, so be ready to brake (the 4f--7/8 what-if, 27.7 mph, about
+9 s before the stop). In steering-only it is "Steering Assist Temporarily Unavailable"; in the judges' replays such a
+block also dropped the always-on latch (unconfirmed on the car), so after the TI recovers steering-only may need MAIN
+cycled, or SET.
 
-If the TI stays off, the banner returns silently whenever openpilot steers at speed. For a fault that needs a power
-cycle (class 1): the TI kept running 54-63 s after the car was switched off (routes 45, 4f and 51; on 4f and 51 still
-when the log ended), so a quick restart probably does not reset it. Use the TI's reset key, or leave the car off for
-several minutes.
+If the TI stays off, the banner returns silently whenever openpilot steers at speed (with the screen dark, unseen). For
+a fault that needs a power cycle (class 1): the TI kept running 54-63 s after the car was switched off (routes 45, 4f
+and 51; on 4f and 51 still when the log ended), so a quick restart probably does not reset it. The TI's reset key is the
+sure way. On route 45 the TI went silent 63 s after switch-off (06:42:42.889) and stayed silent to 06:44:12.8, so
+leaving the car off for several minutes fits; whether that silence clears a class 1 code is unverified.
 
 **First drive.**
 1. A normal drive: selfdriveState.alertType never `mazdaTiDropout/warning`; `carState.carFaultedNonCritical` never set
    while driving (after a power-down HIN_ERR frame in P it may stay set: harmless, nothing steers in P); no
    `mazdaTiFault` carlog while driving.
-2. CPU unchanged: procLog card at most about 55 %, selfdrived about 47 % of a core; selfdrived runs without a restart
-   or "Communication Issue" through the first minutes of steering (aol_cues calls `CS._get` on every steering frame;
-   low risk by pycapnp 2.1.0's source, where attribute access itself goes through `_get`).
-3. If a dropout happens: the warning about 0.5 s after the TI's report, 2 s of sound, the banner until about 1 s after
-   RUN, then "Steering Resumed"; the warning itself disengages and cancels nothing (a lane-keep block during the
-   dropout still brings the existing alarm: `event_scan.py` shows it as steerTempUnavailable). Note what the dash
-   showed, whether the wheel felt weaker, and the speed.
+2. CPU unchanged: procLog card about 55 % (medians 52-55.6 %, up to 57.5 % on caa35bfac's 12-17 drives; b9d564bdd
+   itself has not run on the device yet), selfdrived about 46-48 % of a core; selfdrived runs without a restart or
+   "Communication Issue" through the first minutes of steering (aol_cues calls `CS._get` on every steering frame; low
+   risk by pycapnp 2.1.0's source, where attribute access itself goes through `_get`).
+3. If a dropout happens: about 0.5 s after the TI's report, 2 s of the soft warning sound and the dash hands-on request
+   (tap the comma screen to see the banner; it stays until about 1 s after RUN), then the "Steering Resumed" beep; the
+   warning itself disengages and cancels nothing (a lane-keep block during the dropout still brings the existing alarm:
+   `event_scan.py` shows it as steerTempUnavailable or steerTempUnavailableSilent). Note what the dash showed, whether
+   the wheel felt weaker, and the speed; at home check with `ti_window.py` and `event_scan.py` (item 4).
 4. Back home: `logs/tools/td/design/ti_window.py <rlog> <from> <to>` around any `mazdaTiFault` carlog (TI state, axes,
    alerts); `logs/tools/td/ti_flag_windows.py` for the published flag against the reconstruction; `event_scan.py` for
    disengage causes. A warning outside a TI fault, or a TI fault while steering with no warning after 0.5 s, is a bug.
@@ -364,8 +422,13 @@ several minutes.
 - AolCues' "Steering Assist On" after a MAIN re-arm inside a TI episode waits behind the banner and is dropped (the
   banner shows the state instead).
 - Wherever LKAS_BLOCK sets during a TI fault, engaged with no steering torque in the last 1.5 s, it is still the
-  pre-existing soft disable that ends gas, brake and steering, at highway speed too (45--13 06:38:41.854, injected;
-  owner decision above).
+  pre-existing soft disable: gas, brake and steering stop while the block lasts and a block of 3 s disengages, at
+  highway speed too (45--13 06:38:41.854, injected; owner decision above). Slowing down through 25-45 mph inside an
+  outage is the usual way in (4f--7/8 what-if).
+- With the comma screen dark (the owner's setting) the banner, "Steering Resumed" and every other non-critical alert
+  are heard and not seen until a tap (owner decision above).
+- The car camera's fault and a TI fault together: S3's latch-down hint waits behind the banner and is dropped (owner
+  decision above).
 - Pre-existing and unconfirmed (the safety judge's counterfactual card replays, fed the logged selfdriveState and safety
   wire): in steering-only, card dropped the always-on latch at the first faulted LKAS_BLOCK frame, in both trees: 51--3
   12:01:39.8 at 27 mph (then AolCues' "Steering Assist Off / Cycle MAIN while moving, or press SET"), 51--7 12:04:53.2
