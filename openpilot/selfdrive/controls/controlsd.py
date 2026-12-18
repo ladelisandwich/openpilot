@@ -25,6 +25,7 @@ from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_l
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS
 from openpilot.starpilot.lateral.steer_limit import make_steer_limit
+from openpilot.starpilot.car.mazda.long_master import make_long_master
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.starpilot.car.hyundai.lateral_fault import LateralFaultLatch
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
@@ -71,6 +72,7 @@ ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
 class Controls:
   steer_limit = None  # starpilot/lateral/steer_limit.py, set in __init__ for a Mazda torque car with the toggle
+  mazda_long_master = None  # starpilot/car/mazda/long_master.py, set in __init__ for the Mazda hybrid longitudinal car
 
   def __init__(self, *, predict_lane_clearance: bool = False) -> None:
     if type(predict_lane_clearance) is not bool:
@@ -128,6 +130,8 @@ class Controls:
     self.steer_limited_by_safety = False
     # Mazda torque cars with the MazdaSteerLimitClassifier toggle: re-decides steer_limited_by_safety (None otherwise)
     self.steer_limit = make_steer_limit(self.CP, self.params)  # starpilot/lateral/steer_limit.py
+    # the Mazda hybrid: no speed controller wind-up while the stock radar drives (None for every other car)
+    self.mazda_long_master = make_long_master(self.CP)  # starpilot/car/mazda/long_master.py
     self.curvature = 0.0
     self.desired_curvature = 0.0
     self.model_turn_assist = ModelTurnAssist()
@@ -469,6 +473,8 @@ class Controls:
       self.LaC.reset()
     if not CC.longActive:
       self.LoC.reset()
+    elif self.mazda_long_master is not None and self.mazda_long_master.not_applied(self.sm):
+      self.LoC.reset()  # the Mazda hybrid's stock radar drives: openpilot's accel is not sent (long_master.py)
 
     # accel PID loop
     publish_takeoff_state = getattr(self.LoC, 'takeoff_starting', False)

@@ -300,11 +300,14 @@ class CarController(CarControllerBase):
     self.apply_torque_last = apply_torque
     self.ti_apply_torque_last = ti_apply_torque
 
+    # Hybrid long: whether openpilot's accel is what the car's ACC master follows this cycle, reported below
+    long_applied = True
     if self.CP.flags & MazdaSafetyFlags.GEN1:
       if self.hybrid:
         # Hybrid long: stock MRCC or radar emulation, re-decided every cycle. While MRCC is the
         # master this runs the plain stock-long path below (cancel spam, RES spam from a stop).
         radar_emulation = self._update_hybrid(CC, CS, can_sends)
+        long_applied = radar_emulation  # MRCC, a takeover still silencing the radar, an undo: nothing of ours is sent
       else:
         # Read once, after CarInterface.init() has run. If the radar refused the programming
         # session it is still transmitting, so never add our frames on top of it -- fall back
@@ -530,6 +533,8 @@ class CarController(CarControllerBase):
           crz_ctrl_resume_active = crz_info_resume_unlatching = False
           synthetic_radar_lead = frames_active and lead_visible
           gas_override = frames_active and CS.out.gasPressed
+        # openpilot's accel goes out only in its command frames (the handover blend included)
+        long_applied = long_active and (pcm_frames is None or pcm_frames == EmulationFrames.COMMAND)
         if (self.frame - self.heartbeat_phase) % RADAR_HEARTBEAT_STEP == 0:
           for bus in (RADAR_BUS, CAM_BUS):
             can_sends.extend(create_radar_heartbeat_messages(bus, self.radar_counter, synthetic_lead=synthetic_radar_lead))
@@ -564,6 +569,12 @@ class CarController(CarControllerBase):
     # are the same command whenever the TI is steering.
     new_actuators.torque = apply_torque / self.ccp.STEER_MAX
     new_actuators.torqueOutputCan = apply_torque
+    if self.hybrid and not long_applied:
+      # Hybrid long: the car's ACC master does not follow openpilot's accel this cycle (MRCC drives, a takeover is still
+      # silencing the radar, or the emulated radar sends keepalive/standby frames). card publishes this in
+      # carOutput.actuatorsOutput and controlsd holds its speed controller reset meanwhile, so it cannot wind up toward
+      # a command nobody receives (starpilot/car/mazda/long_master.py; 4f--6 20:07:00). Nothing sent changes.
+      new_actuators.longControlState = LongCtrlState.off
 
     self.frame += 1
     if _projection is not None:

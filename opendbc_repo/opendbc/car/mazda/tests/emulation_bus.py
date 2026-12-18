@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from opendbc.can.packer import CANPacker
 from opendbc.car.structs import CarParams, car
 from opendbc.car.mazda.interface import CarInterface
-from opendbc.car.mazda.longitudinal import CAM_BUS, RADAR_BUS
+from opendbc.car.mazda.longitudinal import CAM_BUS, RADAR_BUS, build_crz_ctrl, build_crz_info
 from opendbc.car.mazda.stock_aol import TI_RE_SAFETY_PARAM
 from opendbc.car.mazda.values import CAR, MazdaSafetyFlags
 from opendbc.safety.tests.common import make_msg
@@ -21,6 +21,7 @@ from opendbc.safety.tests.libsafety import libsafety_py
 MS = 1_000_000
 CYCLE_NS = 10 * MS
 CRZ_INFO, CRZ_CTRL, CRZ_BTNS = 0x21B, 0x21C, 0x09D
+UDS = 0x764
 BUTTON_INV = {"CAN_OFF": "CAN_OFF_INV", "RES": "RES_INV", "SET_P": "SET_P_INV", "SET_M": "SET_M_INV",
               "DISTANCE_LESS": "DISTANCE_LESS_INV", "DISTANCE_MORE": "DISTANCE_MORE_INV", "MODE_X": "MODE_X_INV",
               "MODE_Y": "MODE_Y_INV"}
@@ -264,3 +265,67 @@ class Car:
   @property
   def n(self) -> int:
     return len(self.out)
+
+
+class HybridCar(Car):
+  """Car with hybrid longitudinal and the stock radar on bus 0 (CRZ_INFO and CRZ_CTRL every 20 ms, MRCC driving): it
+  falls silent the cycle after the car controller's programming-session request and speaks again after its
+  default-session request. The driver's mode choice is `experimental`, the FSC gate (CarState.fsc_settled) is
+  `fsc_ok`; the car controller's longControlState, master and emulation frames of every cycle and the icon's states
+  are recorded. The panda is left out: this is about what the car controller decides, returns and sends.
+  controller: another CarController class to run instead (built as CarInterface builds its own)."""
+  def __init__(self, CP=None, controller=None):
+    super().__init__(CP if CP is not None else ti_re_cp(hybrid=True))
+    self.panda.rx = lambda t_ns, frames: None
+    self.panda.tx = lambda t_ns, sends: None
+    if controller is not None:
+      self.CI.CC = controller({bus: cp.dbc_name for bus, cp in self.CI.can_parsers.items()}, self.CP)
+      self.CI.CC.radar_suppress_failed = False
+    self.radar_on, self.radar_ctr, self.experimental, self.fsc_ok = True, 0, False, True
+    harness = self
+
+    class FscGate(type(self.CI.CS)):
+      @property
+      def fsc_settled(self):
+        return harness.fsc_ok
+    self.CI.CS.__class__ = FscGate
+    cc = self.CI.CC
+    self.statuses: list[int] = []
+    cc._publish_hybrid_master = self.statuses.append
+    cc._hybrid_experimental = lambda: self.experimental
+    self.states: list = []
+    self.masters: list = []
+    self.frames: list = []
+    apply = self.CI.apply
+
+    def capture(cc_msg, t_ns):
+      actuators, sends = apply(cc_msg, t_ns)
+      self.states.append(actuators.longControlState)
+      self.masters.append(self.CI.CC.hybrid_radar.state)
+      self.frames.append(None if self.CI.CC.pcm_cruise is None else self.CI.CC.pcm_cruise_frames)
+      return actuators, sends
+    self.CI.apply = capture
+    # the frames pcm_cruise chose this cycle, for the assertions (the controller keeps no copy)
+    update = cc.pcm_cruise.update
+
+    def frames(**kw):
+      cc.pcm_cruise_frames = update(**kw)
+      return cc.pcm_cruise_frames
+    cc.pcm_cruise.update = frames
+    cc.pcm_cruise_frames = None
+
+  def car_frames(self, w, t_ns):
+    frames, btns = super().car_frames(w, t_ns)
+    if self.radar_on and (t_ns // CYCLE_NS) % 2 == 0:
+      frames.append((CRZ_INFO, build_crz_info(-0.4, self.radar_ctr, True, False, w.v), RADAR_BUS))
+      frames.append((CRZ_CTRL, build_crz_ctrl(True, False, False, False), RADAR_BUS))
+      self.radar_ctr = (self.radar_ctr + 1) % 16
+    return frames, btns
+
+  def run(self, w: World, c: Control, n: int = 1):
+    for _ in range(n):
+      self.step(w, c)
+      for addr, dat, bus in self.out[-1]["sends"]:
+        if addr == UDS and bus == RADAR_BUS and dat[:2] == b"\x02\x10":
+          self.radar_on = dat[2] == 0x01  # programming (0x02) silences the radar, default (0x01) restarts it
+    return self
