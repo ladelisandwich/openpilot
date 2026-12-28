@@ -60,7 +60,7 @@ SAFETY_TESTS = 'opendbc_repo/opendbc/safety/tests'
 GROUPS: dict[str, Group] = {
   'opendbc-mazda': Group(('opendbc_repo/opendbc/car/mazda/tests',),
                          ('--ignore=opendbc_repo/opendbc/car/mazda/tests/test_native_engagement_callers.py',),
-                         note='car port, TI, hybrid, stop-and-go; ~10 s'),
+                         note='car port, TI, hybrid, stop-and-go; ~2.5 min in one process, most of it the closed-loop stops'),
   'opendbc-mazda-native': Group(('opendbc_repo/opendbc/car/mazda/tests/test_native_engagement_callers.py',), slow=True,
                                 note="Dom's Mazda native-engagement replay; ~90 s"),
   'car-interfaces': Group(('opendbc_repo/opendbc/car/tests/test_car_interfaces.py',), ('-k', 'MAZDA')),
@@ -72,6 +72,11 @@ GROUPS: dict[str, Group] = {
                         note='libsafety is compiled from the C sources at test time, so header edits are live'),
   'aol-mazda': Group(('openpilot/starpilot/aol/tests',), ('-k', 'mazda or Mazda'),
                      note='the Mazda cases of the 13k-test AOL suite; ~12 s'),
+  'conditional-hold': Group(('openpilot/starpilot/conditional_mode/tests', 'openpilot/starpilot/tests/test_ford_recorded_departure.py',
+                             'openpilot/starpilot/tests/test_mqb_stopped_lead.py'),
+                            note="StarPilot's own suite for the conditional mode's stop hold and its release, every brand"),
+  'long-control': Group(('openpilot/starpilot/longitudinal/tests',), slow=True,
+                        note="StarPilot's own longitudinal suite, every brand (~1000 tests, ~2 min in one process)"),
   'starpilot-mazda': Group(('openpilot/starpilot/car/mazda/tests', 'openpilot/starpilot/aol/tests/test_full_engagement.py'),
                            note="card's and selfdrived's Mazda hooks and their call sites, flag consistency (C, C++, Python); " +
                                 "Dom's every-intent-owner engagement cases, whose ids -k mazda does not select"),
@@ -155,6 +160,10 @@ RULES: tuple[Rule, ...] = (
   Rule(('openpilot/selfdrive/pandad/pandad',), note='compiled pandad: `compiled` checks it against its recorded sources'),
   # StarPilot's Mazda modules and the Dom files that call them
   Rule(('openpilot/starpilot/car/mazda/**',), ('starpilot-mazda',)),
+  Rule(('openpilot/starpilot/conditional_mode/stop_release.py', 'openpilot/starpilot/car/mazda/stop_release.py'),
+       ('starpilot-mazda', 'conditional-hold'), note="plannerd's release of a held stop: every brand goes through owner_for"),
+  Rule(('openpilot/starpilot/longitudinal/extension.py',), ('starpilot-mazda', 'opendbc-mazda', 'long-control'),
+       note="LongControl's vehicle extension: every brand builds one"),
   Rule(('openpilot/starpilot/car/mazda/hybrid_buttons.py',), ('ui-mazda', 'selfdrived')),
   Rule(('openpilot/starpilot/car/mazda/model_smoothing.py', 'openpilot/starpilot/car/hyundai/model_smoothing.py'),
        ('starpilot-mazda', 'modeld', 'lateral-ti')),

@@ -1,6 +1,6 @@
 """Radar emulation stop-and-go in the owner's configuration end to end, closed loop at 100 Hz: the car's frames through the
-real CarState (emulation_bus: ENGINE_DATA, WHEEL_SPEEDS, PEDALS, CRZ_BTNS; here also EPB's HOLD_STATE, and ENGINE_DATA's
-speed reading 0 below ENGINE_STANDSTILL), the real CarController with pcm_cruise.py and buttons.py (safety param 265,
+real CarState (emulation_bus: ENGINE_DATA, WHEEL_SPEEDS, PEDALS, CRZ_BTNS; here also EPB's HOLD_STATE, the hazard switch, and
+ENGINE_DATA's speed reading 0 below ENGINE_STANDSTILL), the real CarController with pcm_cruise.py and buttons.py (safety param 265,
 always-on lateral, the radar emulation longitudinal tuning), and every frame it sends through the panda's param-265
 safety. Hybrid: emulation_bus.HybridCar adds the stock radar, which openpilot takes over at 10 m/s before the stop
 (Experimental Mode on), and leaves the panda out.
@@ -19,7 +19,7 @@ from opendbc.car.structs import car
 from opendbc.car.mazda.longitudinal import accel_cmd_to_accel
 from opendbc.car.mazda.tests.emulation_bus import Car, Control, HybridCar, World
 from opendbc.car.mazda.tests.test_stop_and_go_sp7 import (CMD_DELAY_S, CREEP, ENGINE_STANDSTILL, HOLD_ENGAGE_S,
-                                                          HOLD_RELEASE_S, PLAN_FRAMES, SUSTAIN_S, TARGET_MOVING,
+                                                          HOLD_RELEASE_S, PLAN_FRAMES, SUSTAIN_LEAD_S, TARGET_MOVING,
                                                           TARGET_STANDSTILL, owners_cp)
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 
@@ -40,9 +40,10 @@ class BusStop:
         kph = 0.0 if w.v < ENGINE_STANDSTILL else w.v * 3.6
         frames[0] = self.packer.make_can_msg("ENGINE_DATA", 0, {"SPEED": kph, "PEDAL_GAS": w.gas})
         frames.append(self.packer.make_can_msg("EPB", 0, {"HOLD_STATE": 3 if harness.hold else 2}))
+        frames.append(self.packer.make_can_msg("TURN_SWITCH", 0, {"HAZARD": int(harness.hazards)}))
         return frames, btns
 
-    self.hybrid = hybrid
+    self.hybrid, self.hazards = hybrid, False
     self.bus = Bus(owners_cp(hybrid=hybrid))
     if hybrid:
       self.bus.experimental = True
@@ -176,8 +177,10 @@ def test_a_sustained_go_leaves_once(hybrid, stop_s):
   moved = sim.moved(go)
   assert moved is not None and leaves_once(sim, moved)
   release = sim.unlatch(go)
-  assert release is not None and 0 <= (release - go) * DT - SUSTAIN_S <= 0.1
+  assert release is not None and -1 <= release - go - int(SUSTAIN_LEAD_S / DT) <= 5
   assert sim.pulses == 1
+  # openpilot's start from the release on, while the car's hold lets go: it is pulling when it first moves
+  assert all(e["info"].cmd == 1200 for e in sim.log[release:moved] if e["info"] is not None)
   departure = [e["info"] for e in sim.log[moved:] if e["info"] is not None and e["v"] <= 1.0]
   assert departure and 0 <= min(i.cmd for i in departure) and max(i.cmd for i in departure) <= 1250
   assert not any(i.stopping for i in departure)
@@ -224,6 +227,22 @@ def test_a_late_carcontrol_at_the_first_motion(hybrid):
   departure = [e["info"] for e in sim.log[moved:] if e["info"] is not None and e["v"] <= 1.0]
   assert departure and 0 <= min(i.cmd for i in departure) and max(i.cmd for i in departure) <= 1250
   assert not any(i.stopping for i in departure) and sim.refused == []
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_the_hazard_switch_before_the_wheels_turn_keeps_the_car(hybrid):
+  """Pressed 0.6 s after openpilot's release, 0.2 s before the car's hold lets go, while openpilot goes on saying go."""
+  sim = BusStop(hybrid=hybrid).approach()
+  sim.run(10.0, False)
+  go = sim.f
+  sim.run(SUSTAIN_LEAD_S + 0.6, True)
+  on, sim.hazards = sim.f, True
+  assert sim.unlatch(go) is not None and sim.v == 0.0
+  sim.run(5.0, True)
+  assert not any(e["res"] for e in sim.log[on:])
+  assert all(e["info"].cmd < 0 and e["info"].stopping for e in sim.log[on:] if e["info"] is not None)
+  assert sim.v == 0.0 and sum(e["v"] for e in sim.log[on:]) * DT < 0.5
+  assert sim.refused == []
 
 
 def test_a_missed_release_pulse_is_sent_again_on_hold_state():

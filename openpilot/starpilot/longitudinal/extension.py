@@ -47,7 +47,9 @@ class LongitudinalExtension:
     self.kp = self.vehicle_policy.kp if self.vehicle_policy is not None else 0.0
     self.ki = getattr(self.vehicle_policy, "ki", None)
     from opendbc.car.toyota.sng import eligible as toyota_sng_eligible, supported as toyota_resume_supported
-    self.ignore_cruise_standstill = bool(getattr(self.vehicle_policy, "ignore_cruise_standstill", False) or
+    from opendbc.car.mazda.values import openpilot_leaves_standstill as mazda_leaves_standstill
+    self.mazda_standstill = mazda_leaves_standstill(CP)
+    self.ignore_cruise_standstill = bool(getattr(self.vehicle_policy, "ignore_cruise_standstill", False) or self.mazda_standstill or
       CP.autoResumeSng and toyota_resume_supported(CP) or
       getattr(startup_preferences, "toyota_sng", False) and toyota_sng_eligible(CP))
 
@@ -145,6 +147,8 @@ class LongitudinalExtension:
       feedforward, stop_freeze = self.stopping_policy.prepare_pid(pid, a_target, error, CS, context)
       freeze_integrator |= stop_freeze
     freeze_integrator |= self.bolt_mode is not None and self.bolt_mode.leaving_experimental
+    # The car cannot answer while its own hold holds it: at the standstill the command is the plan's target, nothing wound up
+    freeze_integrator |= self.mazda_standstill and CS.standstill
     return feedforward, freeze_integrator
 
   def shape_output(self, output_accel, a_target, error, CS, last_output, previous_state, should_stop, context):

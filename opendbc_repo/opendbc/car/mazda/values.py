@@ -105,6 +105,14 @@ class MazdaSafetyFlags(IntFlag):
 MazdaFlags = MazdaSafetyFlags
 
 
+def openpilot_leaves_standstill(CP) -> bool:
+  """Radar emulation: openpilot is the car's ACC, so its long control may leave 'stopping' at a standstill (openpilot 0.11
+  keeps it there while cruiseState.standstill, which this car always sets at a standstill, for a stock ACC that waits for
+  RES). The car controller then sees openpilot's own start command while the car's hold lets go, as on StarPilot 6
+  (carcontroller.py). RES is still pressed: cruiseState.standstill itself, and so CC.cruiseControl.resume, is unchanged."""
+  return CP.brand == "mazda" and bool(CP.openpilotLongitudinalControl) and bool(CP.flags & MazdaSafetyFlags.RADAR_EMULATION)
+
+
 @dataclass
 class MazdaPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'mazda_2017'})

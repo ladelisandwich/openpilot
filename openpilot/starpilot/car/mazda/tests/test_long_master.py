@@ -96,7 +96,10 @@ def controls(master):
   namespace: dict = {}
   exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), str(SOURCE), 'exec'), namespace)
   cp = mazda_cp()
-  assert create_extension(cp) is None  # as the car runs: LongControl.reset() resets only the PID
+  extension = create_extension(cp)       # as the car runs: only the standstill switch (values.openpilot_leaves_standstill),
+  assert extension is not None and extension.ignore_cruise_standstill   # nothing in it to reset: LongControl.reset()
+  assert all(getattr(extension, name) is None for name in               # still resets only the PID
+             ('vehicle_policy', 'toyota_output', 'stopping_policy', 'ioniq6_start', 'gm_start', 'vehicle_stop'))
   self = NS(LoC=LongControl(cp), mazda_long_master=master, sm=SubMaster('off'))
 
   def step(a_target, a_ego, v_ego=30.0, report='off', long_active=True):

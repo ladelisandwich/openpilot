@@ -6,6 +6,7 @@ from openpilot.selfdrive.controls.radard import get_RadarState_from_vision
 from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.conditional_mode.projection import _standstill_path_extent
+from openpilot.starpilot.car.mazda.stop_release import MazdaStopRelease, eligible as mazda_eligible
 from openpilot.starpilot.conditional_mode.stop import FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M
 
 SOURCES = ('carState', 'carControl', 'controlsState', 'selfdriveState', 'radarState', 'modelV2')
@@ -21,7 +22,11 @@ def _supported(cp):
 
 
 def owner_for(cp):
-  return StoppedLeadRelease() if _supported(cp) else None
+  if not _supported(cp):
+    return None
+  if mazda_eligible(cp):
+    return MazdaStopRelease(StoppedLeadRelease())
+  return StoppedLeadRelease()
 
 
 class StoppedLeadRelease:

@@ -2,21 +2,21 @@
 
 What openpilot gives the car controller here is not what StarPilot 6 gave it (test_stop_and_go.py models a start as the
 long state 'starting' with startAccel 1.2):
-- its own LongControl, used here as is: at a standstill it stays 'stopping' whatever the plan says (the car's cruise
-  standstill keeps it there), with the stopping output of -2.0 m/s^2, and only goes 'pid' once the car moves; 'starting'
-  never comes;
+- its own LongControl, used here as is: it has no 'starting' state. With values.openpilot_leaves_standstill it goes
+  'pid' with the plan's go at the standstill, with the plan's own target as its command, and 'stopping' with the plan's
+  stop. (Until 2026-12-27 it stayed 'stopping', at -2.0 m/s^2, until the car moved: the push came a second late);
 - CC.cruiseControl.resume is the plan's no-shouldStop at the standstill, from one 20 Hz plan cycle to the next;
 - carControl reaches the car controller one cycle after the carState it was computed from, and cc_lag cycles later
   still when card reuses the last carControl because the next one is late (routes 54-61: 21% of long-active cycles, two
   in a row on 0.17%);
 - the planner's target at a standstill with faster lead takeoffs is +3.5 m/s^2, and it stays on the first moving cycle;
 - with faster takeoffs controlsd publishes the long state LongControl has just computed, without them the one of the
-  cycle before (state_lag): a car that has just moved is then sent 'stopping' with the pid's command for a cycle (route
-  0000000d 19:21:56.24).
+  cycle before (state_lag): the first cycle of a go is then 'stopping' with the pid's command.
 
 The car is a small model of what the logs show (routes 00000054 12:25:15-18 and 12:27:55-58, 00000057 12:26:16-20):
 its hold lets go HOLD_RELEASE_S after openpilot's release (the RESUME_UNLATCHING frames; missed_pulses: it ignores that
-many first) and, once it has, the car creeps at idle and a brake command does not hold it at the standstill; its hold
+many first) and, once it has, the car creeps at idle, or with openpilot's push if that has arrived (stuck: it does not
+move at all), and a brake command does not hold it at the standstill; its hold
 reads HOLD_STATE 3 (CarState.auto_hold_active) from HOLD_ENGAGE_S into the stop; ENGINE_DATA's speed
 (CarState.standstill) reads 0 below ENGINE_STANDSTILL; moving, the car follows ACCEL_CMD CMD_DELAY_S late; braked to a
 stop, it stays there while braked.
@@ -32,9 +32,10 @@ import pytest
 
 from opendbc.car.carlog import carlog
 from opendbc.car.structs import car
-from opendbc.car.mazda.carcontroller import DEPARTURE_STOP_FRAMES, DEPARTURE_UNLATCH_RETRY_FRAMES
+from opendbc.car.mazda.carcontroller import (DEPARTURE_STOP_FRAMES, DEPARTURE_UNLATCH_RETRY_FRAMES, RESUME_PRESS_FRAMES,
+                                             RESUME_SUSTAIN_FRAMES, RESUME_SUSTAIN_LEAD_FRAMES)
 from opendbc.car.mazda.interface import CarInterface
-from opendbc.car.mazda.longitudinal import RADAR_BUS, accel_cmd_to_accel
+from opendbc.car.mazda.longitudinal import RADAR_BUS, accel_cmd_to_accel, accel_to_accel_cmd, near_stop_brake_accel
 from opendbc.car.mazda.tests.emulation_bus import ti_re_cp
 from opendbc.car.mazda.tests.test_stop_and_go import LANEINFO, emulation_car
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
@@ -42,7 +43,8 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 DT = 0.01
 CRZ_INFO, CRZ_CTRL, CRZ_BTNS, RES_BIT = 0x21B, 0x21C, 0x09D, 0x04
 PLAN_FRAMES = 5                  # the plan at 20 Hz
-SUSTAIN_S = 0.5                  # how long openpilot's go has to last before the hold is released
+SUSTAIN_S = 0.5                  # how long openpilot's go has to last before the hold is released, nobody ahead
+SUSTAIN_LEAD_S = 0.25            # and behind a car
 START_ACCEL = 1.2                # the ceiling on the departure until 1 m/s (StarPilot 6's startAccel)
 RELEASE_S = 0.5                  # without a go for this long at a standstill, the release is taken back
 HOLD_RELEASE_S = 0.8             # the car's hold: release frames -> HOLD_STATE 2 plus the first creep (logs 0.7-0.95 s)
@@ -118,7 +120,7 @@ class Sp7Stop:
   default_config = "ti_re"
 
   def __init__(self, *, hazards: bool = False, lead: bool = True, state_lag: bool = False, cc_lag: int = 0,
-               missed_pulses: int = 0, creep: float = CREEP, config: str | None = None):
+               missed_pulses: int = 0, creep: float = CREEP, stuck: bool = False, config: str | None = None):
     self.config = config or self.default_config
     self.CI = owners_car() if self.config == "ti_re" else emulation_car()
     self.state_lag = state_lag
@@ -132,16 +134,19 @@ class Sp7Stop:
     self.held, self.release_frame, self.creeping = True, None, False
     self.missed_pulses, self.pulses, self.pulse_frames, self.unlatch_prev = missed_pulses, 0, [], False
     self.creep = creep
+    self.stuck = stuck
     self.stand_frames = 0
     self.cmd = 0.0
     self.cmd_hist = deque([0.0] * int(round(CMD_DELAY_S / DT)), maxlen=int(round(CMD_DELAY_S / DT)))
     self.should_stop, self.a_target = True, 0.0
+    self.blinkers = (False, False)
     self.cs_prev = self._cs(False)
     self.log: list[dict] = []
 
   def _cs(self, gas: bool):
     standstill = self.v < ENGINE_STANDSTILL
-    cs = car.CarState.new_message(vEgo=self.v, aEgo=self.a, standstill=standstill, canValid=True, gasPressed=gas)
+    cs = car.CarState.new_message(vEgo=self.v, aEgo=self.a, standstill=standstill, canValid=True, gasPressed=gas,
+                                  leftBlinker=self.blinkers[0], rightBlinker=self.blinkers[1])
     cs.cruiseState.enabled = cs.cruiseState.available = True
     cs.cruiseState.standstill = standstill
     return cs
@@ -203,7 +208,7 @@ class Sp7Stop:
       if self.release_frame is not None and f >= self.release_frame:
         self.held, self.creeping = False, True
     elif self.creeping:
-      a = max(self.creep, delayed)          # released at the standstill: the brake command does not hold it (logs)
+      a = 0.0 if self.stuck else max(self.creep, delayed)   # released at the standstill: the brake command does not hold it (logs)
       self.creeping = self.v < ENGINE_STANDSTILL
     elif self.v <= 0.0 and delayed < 0.0:
       a = 0.0                               # braked to a stop
@@ -263,16 +268,16 @@ def leaves_once(sim: Sp7Stop, moved: int) -> bool:
 # --- R1: a plan flicker at a standstill releases nothing ----------------------------------------------------------------
 
 @pytest.mark.parametrize("stop_s", [3.0, 21.0])
-@pytest.mark.parametrize("go_s", [0.05, 0.1, 0.35])
-def test_a_short_go_at_a_standstill_changes_nothing_on_the_bus(stop_s, go_s):
+@pytest.mark.parametrize("lead, go_s", [(True, 0.05), (True, 0.1), (True, 0.2), (False, 0.05), (False, 0.35), (False, 0.45)])
+def test_a_short_go_at_a_standstill_changes_nothing_on_the_bus(stop_s, lead, go_s):
   """Routes 00000054 12:25:15.1 and 12:27:55.35 (one plan cycle, a lead creeping off 4 m ahead, 21 s and 105 s into
   the stop) and 12:31:52.65 (0.35 s, no lead, then 38 s more of the model's stop). The same stop without the flicker sends
   the same bytes: no RES, no unlatching, the stop bits and the hold as they were."""
   def plan(flicker):
     return lambda t: flicker and stop_s <= t < stop_s + go_s
-  base = Sp7Stop().run(stop_s + 6.0, plan(False))
-  sim = Sp7Stop().run(stop_s + 6.0, plan(True))
-  assert any(e["resume"] for e in sim.log)                   # openpilot did say go
+  base = Sp7Stop(lead=lead).run(stop_s + 6.0, plan(False))
+  sim = Sp7Stop(lead=lead).run(stop_s + 6.0, plan(True))
+  assert any(e["resume"] and e["state"] == "pid" for e in sim.log)   # openpilot did say go, with its own command
   assert sim.res_frames() == [] and sim.unlatch() is None
   assert [e["info"] for e in sim.log] == [e["info"] for e in base.log]
   assert [e["ctrl"] for e in sim.log] == [e["ctrl"] for e in base.log]
@@ -293,17 +298,23 @@ def test_a_sustained_go_releases_once_and_the_car_leaves_without_stopping_again(
   sim.run(8.0, True)
   moved = sim.moved(go)
   assert moved is not None
-  # openpilot's long state at the standstill is the real one: 'stopping' with the stopping output (ramping down to
-  # -2.0 m/s^2) while it says go
-  standing = [e for e in sim.log[go:moved] if e["resume"]]
-  assert standing and all(e["state"] == "stopping" and e["accel"] < -1.0 for e in standing)
-  release = sim.unlatch(go)
-  assert release is not None and 0 <= (release - go) * DT - SUSTAIN_S <= 0.1
-  res = sim.res_frames(go)
-  assert res and (res[0] - go) * DT >= SUSTAIN_S
-  # from the release until the car moves: released, never back on the hold brake or the stop bits; one unlatch pulse
-  assert all(released(i) for f, i in sim.infos(release, moved))
+  # openpilot's long control is the real one: 'pid' with the planner's standstill target while it says go
+  standing = [e for e in sim.log[go + 2:moved] if e["resume"]]
+  assert standing and all(e["state"] == "pid" and e["accel"] > 3.0 for e in standing)
+  # released on the cycle that completes the wait (or the next: CRZ_INFO goes out every other cycle)
+  release, waited = sim.unlatch(go), int((SUSTAIN_LEAD_S if lead else SUSTAIN_S) / DT) - 1
+  assert release is not None and 0 <= release - go - waited <= 3
+  # the first RES with the release, then every RESUME_PRESS_FRAMES
+  res = [f for f in sim.res_frames(go) if f < moved]
+  assert res and release - 2 <= res[0] <= release and res[0] - go >= waited
+  assert {b - a for a, b in zip(res, res[1:], strict=False)} == {RESUME_PRESS_FRAMES}
+  # from the release until the car moves: released, never back on the hold brake or the stop bits; one unlatch pulse; and
+  # openpilot's start already, bounded: the car answers half a second late and its hold takes longer than that
+  assert all(released(i) and accel_cmd(i) == 1200 for f, i in sim.infos(release, moved))
   assert sim.pulses == 1
+  # so the car is pulling as soon as its hold has let go: walking pace within a second of its first motion (creeping until
+  # a command sent only then arrives, it took 1.6 s)
+  assert sim.first(lambda e: e["v"] >= 1.0, moved) - moved <= 100
   # it does not stop again: no re-roll
   assert leaves_once(sim, moved)
 
@@ -314,6 +325,50 @@ def test_the_release_waits_for_a_res_frame_on_the_bus():
   go = sim.f
   sim.run(2.0, True)
   assert sim.res_frames(go)[0] <= sim.unlatch(go)
+
+
+@pytest.mark.parametrize("accel, blinkers, leaves", [(0.2, (False, False), False), (0.29, (False, False), False), (0.35, (False, False), True),
+                                                     (3.5, (True, False), False), (3.5, (False, True), False)])
+def test_with_nobody_ahead_only_a_real_start_leaves(monkeypatch, accel, blinkers, leaves):
+  """At a light with nobody ahead only the model holds the car (StarPilot's stop hold commits to some of these stops): its go alone
+  came more than 3 s early at 9 of 41 logged stops, never when it asked for CLEAR_START_ACCEL (route 00000057 12:37, 57 s
+  before the light changed). And a signalled turn waits for the driver. Behind a car neither applies: the lead MPC holds."""
+  monkeypatch.setitem(globals(), "TARGET_STANDSTILL", accel)
+  for lead in (False, True):
+    sim = Sp7Stop(lead=lead)
+    sim.blinkers = blinkers
+    stopped(sim, 10.0).run(4.0, True)
+    assert (sim.moved() is not None) == (leaves or lead)
+    if not (leaves or lead):
+      assert sim.res_frames() == [] and sim.unlatch() is None and all(holding(i) for f, i in sim.infos(300))
+
+
+def test_a_start_with_nobody_ahead_stands_when_openpilot_asks_for_less_after_it(monkeypatch):
+  """Once released the car's hold has let go: a command that dips below CLEAR_START_ACCEL before the car moves takes nothing back."""
+  sim = stopped(Sp7Stop(lead=False), 10.0)
+  go = sim.f
+  sim.run(SUSTAIN_S + 0.1, True)
+  assert sim.unlatch(go) is not None
+  monkeypatch.setitem(globals(), "TARGET_STANDSTILL", 0.15)
+  sim.run(7.0, True)
+  moved = sim.moved(go)
+  assert moved is not None and all(released(i) for f, i in sim.infos(sim.unlatch(go), moved)) and leaves_once(sim, moved)
+
+
+def test_the_waits_are_whole_press_periods():
+  """The first RES goes out with the release only because of this (carcontroller.py counts the presses from the go)."""
+  assert RESUME_SUSTAIN_FRAMES % RESUME_PRESS_FRAMES == RESUME_SUSTAIN_LEAD_FRAMES % RESUME_PRESS_FRAMES == 0
+  assert RESUME_SUSTAIN_FRAMES * DT == SUSTAIN_S and RESUME_SUSTAIN_LEAD_FRAMES * DT == SUSTAIN_LEAD_S
+
+
+def test_the_push_is_openpilots_own_when_it_asks_for_less_than_the_start(monkeypatch):
+  """A gentle go (the model's +0.4 behind a car that creeps off, route 00000064 12:26:41): that, not the ceiling."""
+  monkeypatch.setitem(globals(), "TARGET_STANDSTILL", 0.4)
+  sim = stopped(Sp7Stop(), 10.0)
+  go = sim.f
+  sim.run(4.0, True)
+  release, moved = sim.unlatch(go), sim.moved(go)
+  assert all(accel_cmd(i) == 400 for f, i in sim.infos(release, moved))          # nothing wound up while its hold held it
 
 
 # --- what openpilot sends once the car moves after the release (R3, R4) --------------------------------------------------
@@ -344,15 +399,14 @@ def test_once_moving_openpilots_own_command_goes_out_bounded_by_the_start(state_
 @pytest.mark.parametrize("state_lag", [False, True])
 def test_a_late_carcontrol_at_the_first_motion_neither_lurches_nor_stops_the_car(stop_s, cc_lag, state_lag):
   """card reuses the last carControl when the next one is late (on 21% of long-active cycles in routes 54-61, twice in a
-  row on 0.17%; the pull-away 0000000a 11-25 10:49:11.70 had four moving cycles still 'stopping'). The first moving
-  cycles then carry the standstill's 'stopping' (its -2.0, or with the long state of the cycle before the pid's +3.5)
-  for longer: no brake frame, nothing above the start, no stop bits, no second stop."""
+  row on 0.17%). The first moving cycles then carry the standstill's resume and +3.5 for longer: no brake frame, nothing
+  above the start, no stop bits, no second stop."""
   sim = stopped(Sp7Stop(state_lag=state_lag, cc_lag=cc_lag), stop_s)
   go = sim.f
   sim.run(8.0, True)
   moved = sim.moved(go)
   assert moved is not None
-  stale = [e for e in sim.log[moved:moved + 12] if e["state"] == "stopping"]
+  stale = [e for e in sim.log[moved:moved + 12] if e["resume"] and e["accel"] > 3.0]
   assert len(stale) >= cc_lag                      # the late carControl did reach the moving car
   departure = [e["info"] for e in sim.log[moved:] if e["info"] is not None and e["v"] <= 1.0]
   assert departure and min(accel_cmd(i) for i in departure) >= 0 and max(accel_cmd(i) for i in departure) <= 1250
@@ -395,7 +449,7 @@ def test_openpilot_stopping_again_once_moving_gets_the_near_stop_braking(state_l
   tolerance), then the near-stop braking with the stop bits on every frame, to a stop."""
   sim = stopped(Sp7Stop(state_lag=state_lag, cc_lag=cc_lag), 10.0)
   go = sim.f
-  sim.run(2.6, True)
+  sim.run(1.5, True)
   moved = sim.moved(go)
   assert moved is not None and sim.log[-1]["v"] < 1.0
   stop = sim.f
@@ -405,8 +459,8 @@ def test_openpilot_stopping_again_once_moving_gets_the_near_stop_braking(state_l
   latched = first + DEPARTURE_STOP_FRAMES
   tolerated = [i for f, i in sim.infos(stop, latched)]
   assert tolerated and not any(stop_bits(i) for i in tolerated) and min(accel_cmd(i) for i in tolerated) >= -300
-  braking = [i for f, i in sim.infos(latched + 2) if not sim.log[f]["standstill"]]
-  assert braking and all(accel_cmd(i) <= -750 and stop_bits(i) for i in braking)
+  braking = [(sim.log[f]["v"], i) for f, i in sim.infos(latched + 2) if not sim.log[f]["standstill"]]
+  assert braking and all(accel_cmd(i) <= accel_to_accel_cmd(near_stop_brake_accel(v), v) + 1 and stop_bits(i) for v, i in braking)
   assert sim.log[-1]["v"] == 0.0
 
 
@@ -420,6 +474,21 @@ def test_a_stop_that_begins_while_the_car_still_reads_standstill_is_not_tolerate
   assert sim.moved(go) == moved
   first_brake = sim.first(lambda e: e["info"] is not None and stop_bits(e["info"]) and not e["standstill"], moved)
   assert first_brake is not None and first_brake - stop <= PLAN_FRAMES + DEPARTURE_STOP_FRAMES + 4
+
+
+def test_a_crawl_below_engine_datas_zero_is_not_taken_to_a_stop(monkeypatch):
+  """41 of the 152 logged standstill readings were crawls whose wheels never stopped (ENGINE_DATA's speed is 0 below about 0.25 m/s):
+  slowing behind a car that then drives on, openpilot never stops, and the car is not braked to a stop for the reading."""
+  sim = Sp7Stop()
+  sim.held, sim.v = False, 2.0
+  sim.cs_prev = sim._cs(False)
+  for target, there in ((-0.6, lambda: sim.v <= 0.55), (0.4, lambda: sim.v >= 1.5)):
+    monkeypatch.setitem(globals(), "TARGET_STANDSTILL", target)
+    monkeypatch.setitem(globals(), "TARGET_MOVING", target)
+    while not there():
+      sim.step(True)
+      assert sim.f < 1500
+  assert any(e["standstill"] for e in sim.log) and min(e["v"] for e in sim.log) > 0.15
 
 
 # --- a go that turns back into a stop before the car moves ---------------------------------------------------------------
@@ -439,7 +508,7 @@ def test_a_stop_flicker_during_the_release_does_not_take_it_back(state_lag):
   assert min(e["v"] for e in sim.log[moved:]) > 0.2
 
 
-@pytest.mark.parametrize("go_s", [SUSTAIN_S + 0.3, SUSTAIN_S + 0.35])   # one plan cycle apart: the release's last
+@pytest.mark.parametrize("go_s", [SUSTAIN_LEAD_S + 0.2, SUSTAIN_LEAD_S + 0.25])   # one plan cycle apart: the release's last
 def test_openpilot_stopping_again_before_the_car_moves_takes_the_hold_back(go_s):   # cycle on both CRZ_INFO phases
   sim = stopped(Sp7Stop(), 10.0)
   go = sim.f
@@ -455,6 +524,26 @@ def test_openpilot_stopping_again_before_the_car_moves_takes_the_hold_back(go_s)
   assert all(holding(i) and stop_bits(i) for f, i in infos if f >= back)
   assert all(sim.log[f]["ctrl"][3] >> 5 >= 3 for f, i in infos if f >= back)
   assert sim.res_frames(stop + 1) == []
+
+
+@pytest.mark.parametrize("ticks", [1, 3])
+def test_a_go_that_has_not_lasted_does_not_let_go_of_a_car_creeping_against_the_brake(ticks):
+  """A go taken back before the car moves: its hold lets go anyway and it creeps against the brake. Another go of 1 or 3 plan cycles
+  at about the first motion, too short for a release, let go of the stop there: a frame at +2000 raw and up to 7 without the stop bits."""
+  first = SUSTAIN_LEAD_S + 0.1
+  ref = stopped(Sp7Stop(creep=0.5), 10.0)
+  go = ref.f
+  ref.run(first, True)
+  ref.run(3.0, False)
+  back, moved = next(f for f, i in ref.infos(ref.unlatch(go)) if holding(i)), ref.moved(go)
+  assert back < moved and ref.log[-1]["v"] == 0.0
+  carried = 0
+  for tick in range((moved - go) // PLAN_FRAMES - ticks, (moved - go) // PLAN_FRAMES + 2):   # plan cycles since the first go
+    sim = stopped(Sp7Stop(creep=0.5), 10.0).run(first, True)
+    sim.run(3.0, lambda t, tick=tick: tick <= round((t + first) / DT) // PLAN_FRAMES < tick + ticks)
+    carried += sum(e["resume"] and not e["standstill"] for e in sim.log[go:])
+    assert all(holding(i) and stop_bits(i) for f, i in sim.infos(back))
+  assert carried                                         # a moving cycle did carry the standstill's go
 
 
 # --- the car's hold misses the release -----------------------------------------------------------------------------------
@@ -478,9 +567,9 @@ def test_a_release_the_cars_hold_missed_is_pulsed_again(stop_s, missed, carlog_e
 
 
 def test_no_second_pulse_once_the_cars_hold_has_let_go():
-  """The car's hold lets go on the pulse but the car does not creep (an uphill: no creep in this model): standing
-  released, wheels still, but HOLD_STATE no longer 3, so no second pulse."""
-  sim = stopped(Sp7Stop(creep=0.0), 10.0)
+  """The car's hold lets go on the pulse but the car does not move (a steep uphill): standing released, wheels still, but
+  HOLD_STATE no longer 3, so no second pulse."""
+  sim = stopped(Sp7Stop(stuck=True), 10.0)
   sim.run(5.0, True)
   assert sim.pulses == 1 and sim.moved() is None and not sim.held
 
@@ -495,16 +584,24 @@ def test_hazards_at_a_standstill_keep_the_hold_through_a_sustained_go():
   assert all(holding(i) for f, i in sim.infos(go))
 
 
-def test_hazards_switched_on_during_the_release_take_it_back():
-  sim = stopped(Sp7Stop(), 10.0)
+@pytest.mark.parametrize("on_s", [0.0, 0.01, 0.25, 0.5, 0.7, 0.75])   # after the release, which the car's hold follows HOLD_RELEASE_S later
+@pytest.mark.parametrize("target", [0.6, 3.5])
+def test_hazards_switched_on_before_the_wheels_turn_keep_the_car(monkeypatch, on_s, target):
+  """openpilot goes on saying go ('pid', its own start command). Taken back at once and a stop again from the first frame: the car creeps
+  off its released hold and is braked to a stop. It drove off with the hazards on (53-124 ft in 8 s)."""
+  monkeypatch.setitem(globals(), "TARGET_STANDSTILL", target)
+  sim = stopped(Sp7Stop(creep=0.6), 10.0)
   go = sim.f
-  sim.run(SUSTAIN_S + 0.2, True)
-  assert sim.unlatch(go) is not None
+  while sim.unlatch(go) is None:
+    sim.step(True)
+  sim.run(on_s, True)
   on = sim.f
-  sim.run(2.0, True, hazards=True)
-  assert sim.res_frames(on + 1) == []
-  back = next(f for f, i in sim.infos(on) if holding(i))
-  assert (back - on) * DT <= RELEASE_S + 0.05
+  assert sim.log[-1]["v"] == 0.0 and accel_cmd(sim.infos(go)[-1][1]) == min(target, START_ACCEL) * 1000
+  sim.run(5.0, True, hazards=True)
+  assert sim.res_frames(on) == []
+  assert all(holding(i) and stop_bits(i) for f, i in sim.infos(on))
+  assert all(sim.log[f]["ctrl"][3] >> 5 >= 3 for f, i in sim.infos(on))     # the hold's CRZ_CTRL profiles
+  assert sim.log[-1]["v"] == 0.0 and sum(e["v"] for e in sim.log[on:]) * DT < 0.5
 
 
 def test_a_wheel_res_releases_at_once_and_openpilots_go_keeps_it():
@@ -553,6 +650,24 @@ def test_the_gas_at_a_standstill_releases_at_once_whatever_the_plan():
   assert all(not holding(i) and released(i) for f, i in sim.infos(press + 1))
 
 
+@pytest.mark.parametrize("tap_s", [0.02, 0.15, 0.2])
+@pytest.mark.parametrize("target, signal", [(0.6, True), (0.2, False)])
+def test_a_standing_car_is_a_stop_whatever_the_long_state_says(monkeypatch, tap_s, target, signal):
+  """The driver taps the gas at a held stop and lets go, the plan already saying go: long control goes from 'off' straight to 'pid'. A go
+  that does not count (a turn signal, or too weak with nobody ahead) leaves the car standing: with the stop bits, as at any stop."""
+  monkeypatch.setitem(globals(), "TARGET_STANDSTILL", target)
+  monkeypatch.setitem(globals(), "TARGET_MOVING", target)
+  sim = Sp7Stop(lead=False)
+  sim.blinkers = (signal, False)
+  stopped(sim, 10.0).run(tap_s, True, gas=True)
+  up = sim.f
+  sim.run(6.0, True)
+  assert "stopping" not in {e["state"] for e in sim.log[up:]} and sim.log[-1]["state"] == "pid"
+  still = [e["info"] for e in sim.log[up + 1:] if e["v"] == 0.0 and e["info"] is not None]
+  assert len(still) > 200 and all(holding(i) and stop_bits(i) for i in still)
+  assert sim.res_frames(up) == [] and sim.log[-1]["v"] == 0.0
+
+
 # --- a lead creeping off: the plan flickers go, then goes ----------------------------------------------------------------
 
 @pytest.mark.parametrize("state_lag", [False, True])
@@ -563,8 +678,9 @@ def test_a_lead_creeping_off_the_car_leaves_once(state_lag):
     return any(s <= t < s + 0.05 for s in (8.0, 10.0, 12.5)) or t >= 14.0
   sim = Sp7Stop(state_lag=state_lag).run(22.0, plan)
   unlatches = [f for f, i in sim.infos() if (i[6] >> 6) & 1]
-  assert unlatches and unlatches[0] * DT >= 14.0 + SUSTAIN_S
-  assert sim.res_frames() and sim.res_frames()[0] * DT >= 14.0 + SUSTAIN_S
+  waited = int((14.0 + SUSTAIN_LEAD_S) / DT) - 1
+  assert unlatches and unlatches[0] >= waited
+  assert sim.res_frames() and sim.res_frames()[0] >= waited
   moved = sim.moved()
   assert moved is not None and min(e["v"] for e in sim.log[moved:]) > 0.2
 
@@ -575,9 +691,9 @@ def test_a_crawl_that_reads_standstill_again_stays_released(state_lag):
   'pid' with the planner's standstill target again. No hold brake comes back, and the target goes out bounded."""
   sim = stopped(Sp7Stop(state_lag=state_lag), 10.0)
   go = sim.f
-  sim.run(3.0, True)
+  sim.run(1.5, True)
   moved = sim.moved(go)
-  assert moved is not None
+  assert moved is not None and sim.log[-1]["v"] < 1.0       # not under way yet: the same departure
   sim.cmd_hist.extend([0.0] * sim.cmd_hist.maxlen)
   sim.v = 0.2                                           # the crawl
   dip = sim.f
@@ -592,7 +708,7 @@ def test_a_stop_flicker_into_a_crawl_that_reads_standstill_stays_released(state_
   """A flicker of the plan's stop that begins while the departure crawls and goes on as ENGINE_DATA's speed drops to 0:
   released for the rest of the tolerance (where the window from the standstill was gone), not the hold at once."""
   sim, go, moved = moving_departure(state_lag)
-  sim.run((moved - go) * DT + 0.6, True)
+  sim.run((moved - go) * DT + 0.3, True)
   while sim.f % PLAN_FRAMES:
     sim.step(True)
   sim.cmd_hist.extend([0.0] * sim.cmd_hist.maxlen)
@@ -624,9 +740,9 @@ def test_each_go_at_a_standstill_is_logged(carlog_events):
 
 def test_the_stop_and_go_passes_the_panda(config):
   """Through the real CarState and the panda's param-265 safety (emulation_bus.Car, libsafety): a stop, a one-cycle go,
-  a sustained go with the long state 'stopping' at the standstill, then the departure with the planner's standstill
-  target on its first moving cycles. Nothing refused, the RES presses among it; ACCEL_CMD within the panda's +-2000 and
-  the departure within the start."""
+  a sustained go with openpilot's start command at the standstill (the panda sees the car standing), then the departure
+  with the planner's standstill target on its first moving cycles. Nothing refused, the RES presses among it; ACCEL_CMD
+  within the panda's +-2000 and the departure within the start."""
   if config != "ti_re":
     pytest.skip("the bus is the owner's car (param 265) whatever the configuration")
   from opendbc.car.mazda.tests.emulation_bus import Car, Control, World
@@ -638,20 +754,20 @@ def test_the_stop_and_go_passes_the_panda(config):
     bus.step(World(v=v), Control(accel=-1.0, state="stopping" if v < 1.0 else "pid", lead=True))
   bus.step(World(v=0.0), Control(accel=-2.0, state="stopping", lead=True), 700)
   blip = bus.n
-  bus.step(World(v=0.0), Control(accel=-2.0, state="stopping", resume=True, lead=True), PLAN_FRAMES)
+  bus.step(World(v=0.0), Control(accel=3.5, state="pid", resume=True, lead=True), PLAN_FRAMES)
   bus.step(World(v=0.0), Control(accel=-2.0, state="stopping", lead=True), 100)
   go = bus.n
 
   def res(start, end=None):
     return [i for i, o in enumerate(bus.out[start:end], start) if any(a == CRZ_BTNS and d[0] & RES_BIT for a, d, b in o["sends"])]
   assert res(blip, go) == [] and all(i.cmd < 0 and not i.unlatching for i in bus.infos(blip, go))
-  bus.step(World(v=0.0), Control(accel=-2.0, state="stopping", resume=True, lead=True), 130)
+  bus.step(World(v=0.0), Control(accel=3.5, state="pid", resume=True, lead=True), 130)
   moving = bus.n
-  bus.step(World(v=0.3), Control(accel=-2.0, state="stopping", resume=True, lead=True))
+  bus.step(World(v=0.3), Control(accel=3.5, state="pid", resume=True, lead=True))
   bus.step(World(v=0.3), Control(accel=3.5, lead=True), PLAN_FRAMES)
   for k in range(150):
     bus.step(World(v=0.3 + 0.006 * k), Control(accel=0.6, lead=True))
   assert bus.panda.refused == []
-  assert res(go, moving) and all(i.cmd >= 0 and not i.stopping for i in bus.infos(go + int(SUSTAIN_S / DT) + 5, moving))
+  assert res(go, moving) and all(i.cmd == 1200 and not i.stopping for i in bus.infos(go + int(SUSTAIN_LEAD_S / DT) + 5, moving))
   assert all(-2000 <= i.cmd <= 2000 for i in bus.infos())
   assert max(i.cmd for i in bus.infos(moving, moving + 100)) <= 1250
