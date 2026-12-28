@@ -22,6 +22,8 @@ stays: it is live (`low_set_speed.py`).
 | Set-speed owner, hybrid mode button, TI readiness, inactive keepalive | `starpilot/car/mazda/card_hooks.py` (`test_card_wiring.py`, `test_low_set_speed.py`, `test_card_hooks.py`, `test_ti_startup.py`) | `card.py`: `self.mazda_hooks` (None for other brands), 4 guarded calls |
 | TCS-off filter, horn bookmarks, hybrid planner mode, their toggles | `starpilot/car/mazda/selfdrive_hooks.py` (`test_selfdrive_wiring.py`) | `selfdrived.py`: `self.mazda_hooks`, 4 guarded calls |
 | Steer-limit classifier | `starpilot/lateral/steer_limit.py` (`starpilot/lateral/tests/test_steer_limit.py`) | `controlsd.py`: `self.steer_limit` (None unless Mazda torque car with the toggle) |
+| When a stop held by Conditional Experimental Mode is left (2026-12-27) | `starpilot/car/mazda/stop_release.py` (`test_stop_release.py`) | `conditional_mode/stop_release.py`: `owner_for` |
+| openpilot may leave a standstill itself (2026-12-27) | `opendbc/car/mazda/values.py` `openpilot_leaves_standstill` (`test_stop_and_go_sp7.py`, `test_long_master.py`) | `longitudinal/extension.py`: `mazda_standstill` |
 | Speed controller held reset while the hybrid's stock radar drives (2026-12-17) | `starpilot/car/mazda/long_master.py` (`test_long_master.py`) | `controlsd.py`: `self.mazda_long_master` (None unless the hybrid car), one guarded `elif` |
 | TI ceiling, speed-shaped plant, error scales (both controllers) | `starpilot/lateral/mazda_ti_shaping.py` `MazdaTiPlant` (`selfdrive/controls/tests/test_latcontrol_mazda_ti.py`) | `latcontrol_torque.py`: `self.mazda_ti`, 3 guarded calls; `generic_torque_policy.py` |
 | "Mazda with a Torque Interceptor" | `opendbc/car/mazda/torque_interceptor.py` `configured()` (`test_flag_consistency.py`) | every TI check calls it |
@@ -42,8 +44,10 @@ committed libraries are aarch64:
 verify.py copy --to ../x86-<name>          # once: a reflink of ../openpilot-x86 without its .git
 verify.py plan [--base REV] [PATH ...]     # changed files -> test groups, rebuilds, notes (default: uncommitted vs HEAD)
 verify.py test [--base REV] [PATH ...]     # rsync the sources into the copy (files deleted here go there too), run them
-verify.py test --all [--skip-slow]         # every group, one pytest process each (~4 min; --skip-slow drops the
-                                           # 95 s opendbc-mazda-native replay)
+verify.py test --all [--skip-slow]         # every group, one pytest process each (longer than the ~4 min it was: the
+                                           # closed-loop stops alone take 2.5); --skip-slow drops the 95 s
+                                           # opendbc-mazda-native replay and the 70 s long-control suite; several at
+                                           # the same time: one `test --no-sync --group NAME` each, after one sync
 git add ...; verify.py receipt             # prebuilt.json from the INDEX, staged (other edits may stay on disk)
 verify.py commit-check                     # staged receipt, no non-aarch64 ELF, compiled products, every fork file mapped
 git commit ...; verify.py check [--range A..B]   # the same on commits
@@ -88,7 +92,190 @@ verify.py pandad                           # prints the on-device pandad build s
   changes what the car is queried for at fingerprinting, which AOL depends on, so that needs a drive).
 
 
+## Resume from a stop: openpilot leaves a stop by itself (2026-12-27, branch `sp7-resume`)
+
+The owner's report (2026-12-27, after the drives of 12-23 to 12-26 on 30582ba20, routes 62-73): "resume from stop does
+not seem to work still with or without a lead car". Built on 30582ba20: one commit with the fix, one with this section.
+Python only: no panda, pandad, cereal or firmware change. Outputs under `logs/tools/`: `stoproll2/` (the real plannerd
+replayed on the logs, the tables; README.txt), `resume-safety`, `resume-realworld` (the closed loop), `resume-code`,
+`resume-fixer` (the fix round) and `resume-final`.
+
+**What the 12-21 fix ("Radar emulation stops", below) missed.** It handles what happens after openpilot says go, and
+behind a car openpilot almost never said go. On those routes openpilot held 9 stops, 7 behind a car. In 5 of the 7 the
+car ahead drove off (up to 14 m), the model and the lead MPC said go, and the plan stayed a stop until the driver's gas
+(64 12-23 12:26, 67 12-23 19:47, 69 12-24 12:02 and 12:04, 70 12-26 12:25). In one the car ahead stood still (70
+12:26), in one the plan went 0.6 s before the gas (69 12:03). No RES press at any standstill, no re-roll.
+
+**The two causes.**
+- **StarPilot's stop hold.** The stop-light detector of Conditional Experimental Mode (`conditional_mode/stop.py`)
+  commits to a stop on the approach, and `plannerd.apply_conditional_stop_hold` then keeps shouldStop set, whatever the
+  model and the lead say, until the detector lets go: a model path of 54 m for 0.5 s, or `StoppedLeadRelease` (a
+  departing lead and the same 54 m). Behind a car the path was 5-51 m long while the model already said go, or not
+  monotonic, as a standing car's mostly is not, which reads as no path. In the logs: `slcState.conditionalMode.reason
+  == "cem_stop"`. With Experimental Mode always on, as the owner has it, this hold is the only thing Conditional
+  Experimental Mode does.
+- **Long control could not leave 'stopping' at a standstill**, because this car sets cruiseState.standstill at every
+  standstill. StarPilot's guard against committing again to a stop it has just cleared needs it out of 'stopping'
+  (`longitudinal_launch_active`), so behind a slow lead the hold came back after one model frame. Those are the
+  one-frame gos of the 12-18 roll and stop ("Radar emulation stops", below): the same root.
+
+`stoproll2/replay_planner.py` runs the real plannerd on the logs. It publishes the car's own stop decision on every
+frame at 12 of 15 stops, on at least 97.6 % at the rest; with only the hold taken out it says go 1.2 to 4.3 s before
+the driver's gas at those 5.
+
+**The fix.**
+- `values.openpilot_leaves_standstill` (radar emulation with openpilot long): LongControl may go to 'pid' at a
+  standstill, through the extension's existing `ignore_cruise_standstill`, so `create_extension()` returns an extension
+  for this car. Its integral is frozen while the car stands. CC.cruiseControl.resume is unchanged: RES is still
+  pressed.
+- `starpilot/car/mazda/stop_release.py`, `MazdaStopRelease`, which `conditional_mode/stop_release.owner_for` makes for
+  this car only: a held stop is also let go of when the plan before the hold (model, lead MPC and cruise together) says
+  go for 0.1 s and either the car ahead is driving off (0.3 m/s or more, up to 20 m ahead and 1.5 m aside), or nobody
+  is ahead (neither lead slot), the model asks for 0.3 m/s^2, no turn is signalled and the wheel is within 25 degrees.
+  A stop sign, a forced stop, the model's own stop, FCW, a failed MPC, a pedal, a door, the belt, a gear other than D,
+  forceDecel and stale messages keep the hold.
+- **A stop that was let go of stays let go of** (`MazdaStopRelease.reset`): when the detector lets go by itself and the
+  plan goes, its light latch is cleared too. Otherwise its handoff to a slow car ahead commits to the same stop again
+  on one path under 54 m or a two-cycle stop of the plan; the wheels turn by then, both rules need a standing car, and
+  plannerd braked the car to a stop 1.7 ft on (closed loop, 12-18 12:27:55 and 12-20 13:50:37).
+- `carcontroller.py`: behind a car a go has to last 0.25 s (`RESUME_SUSTAIN_LEAD_FRAMES`), with nobody ahead 0.5 s.
+  With nobody ahead it counts only if it asks for `CLEAR_START_ACCEL` (0.3 m/s^2) with no turn signalled, at every
+  stop, held or not. RES presses are counted from the go, so the first one goes out with the release.
+- `carcontroller.py`: openpilot's own start command goes out from the release on, up to the 1.2 m/s^2 ceiling, while
+  the car's hold is still letting go. It was 0 until the wheels turned, and the car answers a command 0.55-0.85 s late.
+- `carcontroller.py`: a standing car without a release is a latched stop whatever the long state says (it can be 'pid'
+  at once now, after a gas tap or on engaging), with the wheels still (under 0.05 m/s): a crawl that only reads
+  standstill is not braked to a stop. Hazards take a release back at once. A go that has not lasted no longer clears
+  the latch at the first moving cycle.
+- Carlog `mazdaEmulationStandstillGo` has a new field `lead`, and with nobody ahead it now covers only gos that count.
+
+**When it leaves by itself.**
+
+| At a stop | openpilot |
+|---|---|
+| Behind a car that drives off | goes: 0.25 s after the plan's go, the wheels turn about 0.8 s later |
+| Behind a car that stands | waits |
+| Nobody ahead, no turn signal | goes once the plan has asked for 0.3 m/s^2 for 0.5 s |
+| Nobody ahead, turn signal on | waits for the driver: RES once the plan says go, or the gas. A stop the detector holds needs the gas |
+| Nobody ahead, wheel past 25 degrees | a held stop waits for the detector's own release |
+| A stop sign openpilot recognises | waits for the driver |
+| Force Stop (on in the owner's settings), a second owner of a stop | can hold the first 2 s of a stop, and again after a short gas tap (route 4f 12-13 20:09:02) |
+| Hazards on | waits, also when switched on after the release up to the first motion |
+
+**Evidence.** Closed loop (`resume-realworld/closed.py`: the real plannerd, LongControl, CarState, CarController and
+the param-265 panda around a car model fitted to the logs, the scene from the log):
+- The 24 stops openpilot has held. Behind a car, 14: the new build leaves by itself at all of them, the installed one
+  never at 4 and 3 to 6.5 s later at 7. Nobody ahead, 10, with the turn signal on at 7: the installed build leaves at
+  all 10, the new one at 6, one of those 5.5 s later. The four it does not leave all had the signal on. A 0.3 s tap on
+  the wheel's RES at the moment the driver went started the car at 4 of the 5 signalled stops concerned; at the fifth
+  the plan did not say go yet.
+- All 150 logged standstills in Drive. Early (more than 3 s before the driver) behind a car: 2 of 45, queues moving up.
+  Nobody ahead: none of 17 (without the 0.3 m/s^2, the model's go alone: 9 of 41, asking for 0.11-0.21). The hold came
+  back after a release at 4 stops before the latch was cleared, at none now.
+- With the turn signal on and nobody ahead when the driver went, 26 of those standstills (16 left, 10 right;
+  `fd4/signalled.py`): the model's go alone, which the installed build follows, came at 17, at 5 of them 4 to 21 s
+  before the driver; with at least 0.3 m/s^2 at 7, never more than 1.2 s before; the new build waits at all 26. All of
+  those gos were the older driving model's: at the 6 such stops with Polaris Vega 2 it never said go.
+- By driving model (`fd4/rules_by_model.py`; the car ran Pop Model V2 from 11-25 to 12-24 08:01, Polaris Vega 2 before
+  and since): behind a car the new rule went at 33 of 68 stops with Pop, at 11 of 18 with Polaris, early by more than 3
+  s at 1 each; nobody ahead at 9 of 41 and 8 of 15, early at none. (The rest were held by the driver until they went,
+  or the go came later.)
+- The start after openpilot's go, installed -> new: behind a car driving off the wheels turn after 1.38 -> 1.07 s, 1
+  m/s after 3.2 -> 1.9 s, 5 mph after 4.2 -> 2.9 s.
+- A go that is taken back rolls the car, installed -> new: nobody ahead, 1 s of go 1.4 -> 1.8 ft, 1.5 s 2.3 -> 3.6 ft,
+  under 0.3 m/s^2 up to 3 -> 0 ft; behind a car with the strongest target, 1 s 0.8 -> 2.0 ft, 1.5 s 1.2 -> 5.3 ft, 2 s
+  3.7 -> 10.2 ft. That is with a target that does not react; with the real plannerd and a car ahead that goes and stops
+  dead again, the gap never fell below 6.6 ft from a start 10.8 ft behind it (6.7 installed, after the same go).
+- Hazards switched on up to 0.75 s after a release: at most 2.7 ft (installed: up to 113 ft with the quickest car
+  model, if the plan goes on asking).
+- Nothing changes while driving: 710,610 logged controller cycles with openpilot long, 0 different while moving, 87 at
+  a standstill. Every other car: the extension, LongControl's tuning and the release owner are unchanged (1,783
+  comparisons over all opendbc cars). CPU: 1.5 us per 10 ms cycle in LongControl, 1.8 us per model frame while a stop
+  is held.
+
+**Reviews.** Three independent reviewers (safety, real world, code), one fix round, one final check. The real-world
+reviewer's blocker was the hold that comes back while the car leaves: the open-loop replay cannot show it, because its
+car never moves. The safety reviewer found the hazards case, the code reviewer the missing stop bits after a gas tap
+and the uncapped frame at the first motion. All are fixed, each with a test that fails without it.
+
+**Tests.** All 13 verify.py groups the change maps to pass on the final sources (4,622 tests, 160 s at the same time in
+one x86 copy). `test_stop_release.py` runs plannerd's own hold with StarPilot's own detector; `test_stop_and_go_sp7.py`
+and `_bus.py` are closed loop. verify.py maps the two StarPilot files (groups conditional-hold and long-control).
+carcontroller.py and values.py change FLM's steering-compatibility token (moot: learning is off for this car).
+
+**Not a way out: "Conditional driving modes: Stock".** It takes the hold away, and with it the only thing besides the
+model that keeps the car at a red light with nobody ahead: on the installed build 9 of 41 logged gos would have been
+more than 3 s early.
+
+**Limits.** Replay and a car model; not driven yet. The model's output in the closed loop is the log's, a standing
+car's until the driver left. Never logged: a push while the car's own hold still holds (0.84 s in the model, at most
++1200 raw; StarPilot 6's code did the same), and a release at 2.6-2.8 s into a stop, about when that hold engages (in
+the model the wheels then turn 2.3 s after the release instead of 0.85, after the retry pulse). When the car ahead
+leaves but the light is still red (it turns right on red), only the model holds the car: with the model's stop one
+second late, 8 to 53 ft at up to 10.6 mph. A lead that goes and stops within a second is followed for a few feet. A
+crawl that openpilot stops and starts again between 0.25 and 0.3 m/s now stops for a moment (48 of 792 simulated
+crawls; the installed build stopped at 30 others). The only two crawls logged with openpilot driving were the 12-18
+re-rolls. `MazdaStopRelease` also applies while the stock radar drives (Experimental Mode off), where the car
+controller has no wait: on the logged stops with nobody ahead it was early at none.
+
+**Follow-ups.** The driver's own RES or gas tap as the go-ahead for a stop the detector holds, or with the turn signal
+on; 0.35 instead of 0.3 m/s^2 for both floors after the first drives (the longest logged false go asked for up to
+0.28); keep the detector's commitment while the car still stands; an uphill backstop.
+
+**First drive (Experimental Mode stops, feet off the pedals, right foot over the brake).**
+1. Behind a car at a light: when it drives off, a gentle start about 1 to 1.5 s later. Nothing 3 s after it moved:
+   press the gas and note the time.
+2. First at a red light, straight on, no turn signal: on green the car moves within about 2 s.
+3. Turn signal on, nobody ahead: it waits. When the way is clear, tap RES, or press the gas.
+4. Stop-and-go traffic; one stop of about 3 s; one uphill.
+5. The car ahead turns right on red: watch that the car stays.
+
+Note the time of a roll and second stop, of a start that feels too hard, and of every stop that needed the gas. Logs after
+the drive: the carlog lines `mazdaEmulationStandstillGo` and `mazdaEmulationUnlatchRetry`, `stoproll2/stops2.py`, then
+`stoproll2/replay_planner.py` (LAUNCH=1) for a stop that did not leave.
+
+**The next change to stops** goes through the closed loop as well as the tests: `resume-realworld/run_jobs.py <x86
+tree> <out> 6 sel=op` (the 24 stops openpilot held, about 2 min; without `sel` all 150) and `resume-final/owner.py` for
+the table.
+
+
+## Drives 62-74 on 30582ba20: the quick start on the road, the driving model's margin, the camera (2026-12-23 to 12-27)
+
+Read with `logs/tools/fd4/` (`lat_extract.py`, `starts.py`, `why_late.py`, `gas_wait.py` for the steering; `events/`
+from `event_scan.py`; `modelstats.py`, `modelid.py`, `devfreq.py`, `modellag.py` for the model). The stops are in the
+section above.
+
+- **The quick start works as built.** 17 of the 19 logs have steering (74 is a one-minute move with the belt off, 6f
+  the camera fault below). Where the comma was ready and the foot off the gas it came 0.13-0.5 s after the first roll,
+  at 1-3 mph; right after a start it waits for the comma, 13-21 s after the log begins.
+- **The gas is what it waits for.** On 10 of the 17 the driver was on the gas when the comma was ready, and steering came
+  0.13-0.22 s after the lift-off: after 14 s of rolling in the median, 45 s at most, at 3 to 34 mph. That is the panda's
+  boot grant (moving, D, no brake and no gas, once per boot), so only a firmware change moves it.
+- After the first start, steering was on for 96 % of the moving time below 5 mph, 89 % at 5-10, 94 % at 10-25 and 98.7
+  % above. The losses: a stop in P with MAIN on (66 12-23 13:23:17: none for 73 s after it, until cruise was set), one
+  hard hand override in a lot (64 12:28:14, 4.5 s), the model lag and the camera, below.
+- **"TAKE CONTROL IMMEDIATELY / Driving Model Lagging"** at 48 mph (6b 12-25 14:47:16 to 14:48:15, several times;
+  cruise dropped twice). modeld ran 44 ms, up to 51, of the 50 ms it has. Two things together: the driving model had been
+  changed on the comma on 12-24 08:01 from Pop Model V2 (`pop223`, 27.8 ms) to Polaris Vega 2 (`spz_polaris_vega2`,
+  37.5 ms), and that start of the comma came up slow, CPU and GPU by 1.15-1.4x at the same reported clocks, bus speeds
+  and temperatures. 3 of the 25 cold starts with logs were like that (0a 11-25, 41 12-11, 6b), each for the whole
+  drive; 6c, after a restart of the comma, was normal. It looks like the ~1.65x state of the CPU section (41 is in both).
+  Pop Model V2 stayed at 34 ms in it. Cause open: `cpu_freq_state` shows nothing.
+- **The car camera's fault again** on an early morning (6e 12-26 06:21:59 at 8 mph; no steering for the rest of 6e and
+  all of 6f, 16 min of driving). The cues came as built ("Steering Assist Off / Car Camera Unavailable", then "Steering
+  Unavailable / Car Camera: Take the Wheel" when cruise was set). The comma was restarted at 60 mph (06:24:39), which
+  did not help; at 12:21 the camera was fine.
+
+
 ## Radar emulation stops: one start after openpilot's go, no roll and second stop (2026-12-21, branch `sp7-stop-roll`)
+
+Superseded in part on 2026-12-27 ("Resume from a stop", above). No longer true here: create_extension() returns None
+and the long state stays 'stopping' until the wheels read motion (it goes to 'pid' with the plan's go at the
+standstill); every go needs 0.5 s (0.25 s behind a car; with nobody ahead 0.5 s of at least 0.3 m/s^2 and no turn
+signal); the car creeps off after about 1.4 s and the push comes a second later (it pushes from the release on, the
+wheels turn after about 1.1 s); hazards just after a release roll the car about 1.3 ft (they take the release back at
+once); faster starts as a follow-up (done). And it did not say that behind a car openpilot's go almost never came:
+StarPilot's stop hold kept it back.
 
 The owner's report (2026-12-21): "when i come to a stop with raidar emulaton running (open pilot tells car to stop) the
 car will roll for a second when i thinks it should go but about a foot later then come to a stop again". Built on the
