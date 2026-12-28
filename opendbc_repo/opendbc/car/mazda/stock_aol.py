@@ -2,6 +2,7 @@ from opendbc.car import structs
 from opendbc.car.mazda.values import CAR, MazdaFlags
 
 CARS = frozenset((CAR.MAZDA_CX5_2022, CAR.MAZDA_CX9_2021))
+TI_RE_CARS = CARS | frozenset((CAR.MAZDA_CX8,))
 
 
 # The ladelisandwich fork's GEN1 with the Torque Interceptor and radar emulation (hybrid longitudinal or not): openpilot
@@ -17,7 +18,7 @@ def qualified(cp, *, marked_only=False):
 
 
 def ti_re_qualified(cp, *, marked_only=False):
-  return (cp.brand == "mazda" and cp.carFingerprint in CARS and
+  return (cp.brand == "mazda" and cp.carFingerprint in TI_RE_CARS and
           int(cp.flags) & ~int(MazdaFlags.HYBRID_LONG) == TI_RE_FLAGS and
           not cp.passive and not cp.notCar and not cp.dashcamOnly and
           cp.transmissionType != structs.CarParams.TransmissionType.manual and
